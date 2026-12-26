@@ -1,4 +1,4 @@
-"""Read-only async tools and their model-facing function schemas."""
+"""Async tools and the function definitions the model sees."""
 
 from __future__ import annotations
 
@@ -20,13 +20,13 @@ _JSON_TYPES = {
 
 @dataclass(frozen=True)
 class Tool:
-    """A trusted, read-only coroutine and its function schema."""
+    """A trusted coroutine and its schema. Handlers enforce any required permissions."""
 
     function: dict
     handler: Callable[..., Awaitable[object]]
 
     def __post_init__(self):
-        # A broken binding is a setup error, independent of model output.
+        # Check the handler signature before the model calls the tool.
         params = self.function["parameters"]
         fields = params.get("properties", {})
         signature = inspect.signature(self.handler)
@@ -37,7 +37,7 @@ class Tool:
     @classmethod
     def from_agent(cls, tool) -> Tool:
         """Wrap an object exposing a function schema and an async call(arguments) method."""
-        schema = dict(name=tool.name, description=tool.description, parameters=tool.parameters)
+        schema = {"name": tool.name, "description": tool.description, "parameters": tool.parameters}
 
         async def invoke(**arguments):
             return await tool.call(arguments)
@@ -53,8 +53,12 @@ class Tool:
         params = function["parameters"]
         fields = params.get("properties", {})
         required = set(params.get("required", ()))
-        if not isinstance(arguments, dict) or not required <= arguments.keys() <= fields.keys():
-            raise ValueError("Arguments do not match tool schema")
+        if not isinstance(arguments, dict):
+            raise TypeError("Expected an object of named arguments")
+        if missing := required - arguments.keys():
+            raise ValueError(f"Missing arguments: {', '.join(sorted(missing))}")
+        if extra := arguments.keys() - fields.keys():
+            raise ValueError(f"Unknown arguments: {', '.join(sorted(extra))}")
         for key, value in arguments.items():
             spec = fields[key]
             kind = spec.get("type")
@@ -65,4 +69,4 @@ class Tool:
             ):
                 raise ValueError(f"Expected {kind} for {key}")
             if "enum" in spec and value not in spec["enum"]:
-                raise ValueError("Argument outside enum")
+                raise ValueError(f"Expected one of {spec['enum']} for {key}")

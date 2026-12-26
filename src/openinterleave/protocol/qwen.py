@@ -1,90 +1,94 @@
-"""Qwen3 ChatML, reasoning blocks and JSON tool calls."""
+"""OpenRLHF-Agent Qwen protocols adapted for interrupted replies and typed tools."""
+
+# Adapted from OpenRLHF-Agent under Apache-2.0.
+# The Qwen chat templates are copied unchanged.
+# https://github.com/Freder-chen/OpenRLHF-Agent/tree/9cf4e7090706911b4860667edebd43327605fbd6/src/openrlhf_agent/model/protocols
 
 import json
-from itertools import groupby
-from operator import attrgetter
+import re
 
-from .base import ModelProtocol
+from .base import CompletionProtocol, templates
 
-
-def _escape(text):
-    # External data cannot insert a ChatML role boundary or close a tool result.
-    return (
-        text.replace("<|", "\uff1c|")
-        .replace("<tool_response>", "\uff1ctool_response>")
-        .replace("</tool_response>", "\uff1c/tool_response>")
-    )
+_JSON_CALL = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
+_FUNCTION = re.compile(
+    r"<tool_call>\s*<function=([^>\s<]+)>\s*(.*?)</function>\s*</tool_call>\s*", re.DOTALL
+)
+_PARAMETER = re.compile(r"<parameter=([^>\s<]+)>(.*?)</parameter>\s*", re.DOTALL)
 
 
-class QwenProtocol(ModelProtocol):
-    """Qwen3 ChatML. vLLM renders the first turn, then only new input is encoded."""
+class Qwen3Protocol(CompletionProtocol):
+    """Qwen3 uses JSON tool calls and prefills <think> when thinking is enabled."""
 
-    async def _load_tokens(self, backend):
-        header = "<|im_start|>assistant\n"
-        if not self.thinking:
-            header += "<think>\n\n</think>\n\n"
-        ids = await backend.tokenize("<|endoftext|><|im_end|>\n" + header)
-        eos, end, newline, *self.assistant_header = ids
-        self.stop_ids = {eos, end}
-        self._turn_end = [end, newline]
+    chat_template = templates.get_template("qwen3.jinja")
 
-    def _content(self, event):
-        if event.role == "user":
-            return _escape(event.text)
-        payload = dict(call_id=event.call_id, name=event.name, result=event.text)
-        return _escape(json.dumps(payload, ensure_ascii=False))
-
-    def _suffix(self, history, events):
-        parts = []
-        if history[-1] in self.stop_ids:
-            parts.append("\n")
-        elif history[-2:] != self._turn_end:
-            parts.append("<|im_end|>\n")
-
-        for role, group in groupby(events, attrgetter("role")):
-            if role == "tool":
-                content = "\n".join(
-                    f"<tool_response>\n{self._content(e)}\n</tool_response>" for e in group
-                )
-                parts.append(f"<|im_start|>user\n{content}<|im_end|>\n")
-            else:
-                for event in group:
-                    parts.append(f"<|im_start|>user\n{self._content(event)}<|im_end|>\n")
-        return "".join(parts)
-
-    def visible_text(self, text):
-        """Hide incomplete reasoning as well as the final stop marker."""
-        text = text.removesuffix("<|im_end|>").removesuffix("<|endoftext|>")
-        text = text.rpartition("</think>")[-1].strip()
-        return None if text.startswith("<think>") else text
-
-    def _calls(self, text):
-        """Read all JSON tool blocks from one completed reply before dispatch."""
-        # Qwen can emit visible text before the first call. Only consecutive
-        # complete calls are allowed after that point.
-        prefix, opening, body = text.partition("<tool_call>")
-        if "</tool_call>" in prefix or "<think>" in prefix:
-            raise ValueError("Malformed tool call or reasoning block")
-        if not opening:
+    def _calls(self, text, *, tools=()):
+        if "<tool_call" not in text and "</tool_call" not in text:
             return []
+        if _JSON_CALL.sub("", text).strip():
+            raise ValueError("Unexpected text outside JSON tool calls")
+
         calls = []
-        decoder = json.JSONDecoder()
-        while True:
-            body = body.lstrip()
-            call, end = decoder.raw_decode(body)
-            rest = body[end:].lstrip()
-            if (
-                not rest.startswith("</tool_call>")
-                or not isinstance(call, dict)
-                or set(call) != {"name", "arguments"}
-                or not isinstance(call["name"], str)
-                or not isinstance(call["arguments"], dict)
-            ):
-                raise ValueError("Invalid tool call")
-            calls.append((call["name"], call["arguments"]))
-            text = rest.removeprefix("</tool_call>").lstrip()
-            if not text:
-                return calls
-            if not text.startswith("<tool_call>"):
-                raise ValueError("Unexpected text after a tool call")
-            body = text.removeprefix("<tool_call>")
+        for block in _JSON_CALL.finditer(text):
+            match json.loads(block[1]):
+                case {"name": str(name), "arguments": dict(arguments)} if name:
+                    calls.append((name, arguments))
+                case _:
+                    raise ValueError("Expected a tool name and an arguments object")
+        return calls
+
+
+class _NestedTagProtocol(CompletionProtocol):
+    """Qwen3.5 and later use nested function and parameter tags."""
+
+    def _calls(self, text, *, tools=()):
+        first = re.search(r"</?tool_call\b", text)
+        if not first:
+            return []
+        functions = {tool["function"]["name"]: tool["function"] for tool in tools}
+        calls = []
+        pos = first.start()
+        while pos < len(text):
+            match = _FUNCTION.match(text, pos)
+            if not match:
+                raise ValueError("Malformed tool call or text between calls")
+            name, body = match.groups()
+            fields = functions.get(name, {}).get("parameters", {}).get("properties", {})
+            arguments = {}
+            cursor = 0
+            while cursor < len(body):
+                parameter = _PARAMETER.match(body, cursor)
+                if not parameter:
+                    raise ValueError("Expected a parameter tag")
+                key, raw = parameter.groups()
+                if key in arguments or re.search(r"</?(?:parameter|function|tool_call)\b", raw):
+                    raise ValueError("Duplicate or malformed parameter")
+                value = re.sub(r"\A\r?\n|\r?\n\Z", "", raw)
+                kind = fields.get(key, {}).get("type")
+                # Qwen3.5 renders booleans and null as Python literals.
+                if kind == "boolean" and value in ("True", "False"):
+                    value = value == "True"
+                elif kind == "null" and value == "None":
+                    value = None
+                elif kind != "string":
+                    try:
+                        value = json.loads(value)
+                    except json.JSONDecodeError:
+                        pass  # Plain text. Environment.submit validates the declared type.
+                arguments[key] = value
+                cursor = parameter.end()
+            calls.append((name, arguments))
+            pos = match.end()
+
+        return calls
+
+
+class Qwen3p5Protocol(_NestedTagProtocol):
+    chat_template = templates.get_template("qwen3p5.jinja")
+
+
+class Qwen3p6Protocol(_NestedTagProtocol):
+    chat_template = templates.get_template("qwen3p6.jinja")
+
+
+class Qwen3p8Protocol(_NestedTagProtocol):
+    chat_template = templates.get_template("qwen3p8.jinja")

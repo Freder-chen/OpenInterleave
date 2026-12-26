@@ -1,4 +1,4 @@
-"""External producers and the per-session event queue."""
+"""Queue user messages and tool results for one session."""
 
 from __future__ import annotations
 
@@ -45,20 +45,16 @@ class Event:
 class Environment:
     """One session. Interactive sessions wait for input between turns until closed."""
 
-    def __init__(
-        self, tools=(), *, interactive: bool = False, wait_for_tools: bool = False, timeout=15.0
-    ):
+    def __init__(self, tools=(), *, interactive: bool = False, timeout=15.0):
         self.tools = {t.function["name"]: t for t in tools}
         self.interactive = interactive
-        self.wait_for_tools = wait_for_tools
         self.timeout = timeout
         self._wake = asyncio.Event()
         self._queue: list[tuple[int, int, Event]] = []
         self._order = count()
         self._jobs: set[asyncio.Task[None]] = set()
         self._call_ids = count(1)
-        self._waiting: dict[str, Event | None] = {}
-        self._remaining = 0
+        self.action_retries = 0
         self.model_tokens = 0
         self.finish_reason: str | None = None
 
@@ -67,7 +63,7 @@ class Environment:
         return [{"type": "function", "function": t.function} for t in self.tools.values()]
 
     def emit(self, event: Event, *, at: int | None = None):
-        """Queue now, or after exactly 'at' total model tokens if scheduled before decoding."""
+        """Queue an event now or when the model reaches token count 'at'."""
         if self.finish_reason is not None:
             raise RuntimeError("Session closed")
         if not isinstance(event, Event):
@@ -93,6 +89,8 @@ class Environment:
         events = []
         while self._queue and self._queue[0][0] <= self.model_tokens:
             events.append(heapq.heappop(self._queue)[2])
+        if any(event.role == "user" for event in events):
+            self.action_retries = 0
         self._wake.clear()
         return events
 
@@ -105,39 +103,55 @@ class Environment:
         return min(chunk_size, self._queue[0][0] - self.model_tokens)
 
     @property
+    def tools_running(self) -> bool:
+        return any(not job.done() for job in self._jobs)
+
+    @property
     def pending(self) -> bool:
         """An idle session can wait for live input or an outstanding tool."""
         if self.finish_reason is not None:
             return False
-        if self.interactive or self._wake.is_set():
-            return True
-        if self.wait_for_tools:
-            return bool(self._waiting)
-        return any(not job.done() for job in self._jobs)
+        return self.interactive or self._wake.is_set() or self.tools_running
 
     async def wait(self):
         """Wait without consuming input. The next poll retrieves the full batch."""
         await self._wake.wait()
 
-    def submit(self, calls: list[tuple[str, dict]]) -> tuple[list[str], bool]:
-        """Launch one validated reply. Return its call IDs and whether to resume decoding."""
+    def can_dispatch(self, events: list[Event]) -> bool:
+        """Skip old tool calls when the user sends a new message."""
+        return not any(event.role == "user" for event in events)
+
+    def invalid_action(self, error: ValueError) -> Event:
+        """Return the rejection to the model without replaying any prior calls."""
+        self.action_retries += 1
+        return Event(
+            "tool",
+            f"No tools ran for this reply ({error}). "
+            "Fix the call format or arguments, or answer in plain text. "
+            "Do not repeat earlier actions.",
+            f"retry_{self.action_retries}",
+            "invalid_action",
+            "error",
+        )
+
+    def submit(self, calls: list[tuple[str, dict]]) -> list[str]:
+        """Start validated calls in the background. Results arrive in completion order."""
         if self.finish_reason is not None:
             raise RuntimeError("Session closed")
         for name, arguments in calls:
             if name not in self.tools:
-                raise ValueError(f"Unknown tool: {name}")
-            Tool.validate_arguments(self.tools[name].function, arguments)
+                raise ValueError(f"Unknown tool {name!r}. Available tools: {', '.join(self.tools)}")
+            try:
+                Tool.validate_arguments(self.tools[name].function, arguments)
+            except (TypeError, ValueError) as error:
+                raise ValueError(f"{name}: {error}") from error
 
         ids = [f"call_{next(self._call_ids)}" for _ in calls]
-        if self.wait_for_tools:
-            # Only the latest batch can resume generation, in the original call order.
-            self._waiting = dict.fromkeys(ids)
-            self._remaining = len(ids)
         for call_id, (name, arguments) in zip(ids, calls, strict=True):
             job = asyncio.create_task(self._run_tool(self.tools[name], call_id, arguments))
             self._jobs.add(job)
             job.add_done_callback(self._jobs.discard)
-        return ids, not self.wait_for_tools
+        return ids
 
     async def _run_tool(self, tool: Tool, call_id: str, arguments: dict):
         async def invoke():
@@ -156,26 +170,13 @@ class Environment:
             if self.finish_reason is not None:
                 raise
             status, result = "cancelled", "Tool cancelled"
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - report tool errors without exposing arguments
             status, result = "error", f"Tool failed: {type(error).__name__}"
         finally:
             _tool_job.reset(token)
         if self.finish_reason is not None:
             return
-        self._publish(Event("tool", result, call_id, tool.function["name"], status))
-
-    def _publish(self, event: Event):
-        """Deliver a tool result immediately or wait for its batch."""
-        if not self.wait_for_tools:
-            self.emit(event)
-        elif event.call_id in self._waiting and self._waiting[event.call_id] is None:
-            self._waiting[event.call_id] = event
-            self._remaining -= 1
-            if self._remaining == 0:
-                for result in self._waiting.values():
-                    if result is not None:
-                        self.emit(result)
-                self._waiting.clear()
+        self.emit(Event("tool", result, call_id, tool.function["name"], status))
 
     async def close(self, *, reason: str | None = None) -> None:
         """Wake waiters, release queued input and cancel live work."""
@@ -184,8 +185,6 @@ class Environment:
         if self.finish_reason is None:
             self.finish_reason = reason or "closed"
             self._queue.clear()
-            self._waiting.clear()
-            self._remaining = 0
             self._wake.set()
             for job in self._jobs - {current}:
                 job.cancel()

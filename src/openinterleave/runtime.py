@@ -1,4 +1,4 @@
-"""Advance one session from environment input to sampled tokens."""
+"""Stream user messages, tool results and model tokens."""
 
 import asyncio
 from collections.abc import AsyncGenerator
@@ -13,6 +13,8 @@ from .protocol.base import ModelProtocol
 class Trajectory:
     token_ids: list[int] = field(default_factory=list)
     finish_reason: str | None = None
+    # A new assistant reply can begin before any tool result arrives.
+    reply_start: int = 0
 
 
 class Runtime:
@@ -41,7 +43,7 @@ class Runtime:
         """Yield accepted events and new model tokens. Only model tokens advance the clock."""
         trajectory.finish_reason = None
         history = trajectory.token_ids
-        # None is idle. The tail marks a new reply whose header has not been sent.
+        # None means idle. The end of the history marks the start of a new reply.
         reply_start = None
         resume = False
         try:
@@ -50,7 +52,7 @@ class Runtime:
                 if env.finish_reason is not None:
                     return
 
-                # Only open a follow-up turn if no input arrived since tool dispatch.
+                # Start another reply if no input arrived after the tool calls.
                 if resume and not events:
                     history.extend(
                         await self.protocol.encode(self.backend, history, [], env.schemas)
@@ -63,6 +65,7 @@ class Runtime:
                     if reply_start == len(history):
                         history.extend(self.protocol.assistant_header)
                         reply_start = len(history)
+                        trajectory.reply_start = reply_start
                     chunk, stopped = await self.backend.generate_tokens(
                         history, max_tokens=env.decode_limit(self.chunk_size), extra_body=extra_body
                     )
@@ -71,7 +74,7 @@ class Runtime:
                     history.extend(chunk)
                     events = env.poll(chunk)
                     if stopped or chunk[-1] in self.protocol.stop_ids:
-                        resume = await self._dispatch(env, trajectory, reply_start, events)
+                        resume = await self._dispatch(env, trajectory, events)
                         reply_start = None
                         if not (events or resume or env.pending):
                             trajectory.finish_reason = (
@@ -85,7 +88,7 @@ class Runtime:
                     if chunk is not None:
                         yield chunk
                 finally:
-                    # Preserve accepted input on generator close unless the session disconnected.
+                    # Keep accepted input if the caller stops reading the stream.
                     if events and env.finish_reason is None:
                         ids = await self.protocol.encode(self.backend, history, events, env.schemas)
                         if env.finish_reason is None:
@@ -113,32 +116,41 @@ class Runtime:
             await env.close(reason=trajectory.finish_reason)
 
     async def _dispatch(
-        self, env: Environment, trajectory: Trajectory, start: int, events: list[Event]
+        self, env: Environment, trajectory: Trajectory, events: list[Event]
     ) -> bool:
-        """Submit complete calls and ask the environment whether to continue immediately."""
+        """Start valid tool calls and keep generating while they run."""
 
         def superseded():
-            return env.finish_reason is not None or any(e.role == "user" for e in events)
+            return env.finish_reason is not None or not env.can_dispatch(events)
 
         if superseded() or not env.schemas:
             return False
+        tokens = trajectory.token_ids[trajectory.reply_start :]
+        if not tokens or (len(tokens) == 1 and tokens[0] in self.protocol.stop_ids):
+            if env.action_retries and not events and not env.tools_running:
+                events.append(env.invalid_action(ValueError("The revised reply was empty")))
+            return False
         try:
-            reply = await self.backend.detokenize(trajectory.token_ids[start:])
+            reply = await self.backend.detokenize(tokens)
         except Exception:
             events.extend(env.poll())
             if superseded():
                 return False
             raise
 
-        # User updates can preempt dispatch during the request. Tool results cannot.
+        # Input can also arrive during detokenization.
         events.extend(env.poll())
         if superseded():
             return False
         try:
-            calls = self.protocol.calls(reply)
-            if calls:
-                _, resume = env.submit(calls)
-                return resume
-        except ValueError:
-            trajectory.finish_reason = "invalid_action"
-        return False
+            calls = self.protocol.calls(reply, tools=env.schemas, token_ids=tokens)
+            if not calls and env.action_retries and not self.protocol.visible_text(reply):
+                if events or env.tools_running:
+                    return False
+                raise ValueError("The revised reply was empty")
+            submitted = env.submit(calls) if calls else []
+        except ValueError as error:
+            events.append(env.invalid_action(error))
+            return False
+        env.action_retries = 0
+        return bool(submitted)

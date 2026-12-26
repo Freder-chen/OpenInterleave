@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,10 +7,25 @@ name = "openinterleave"
 version = "0.1.0"
 description = "An append-only runtime for interruptible LLM agents using vLLM"
 requires-python = ">=3.10"
-dependencies = ["openai>=2,<3"]
+dependencies = ["jinja2>=3.1,<4", "openai>=2,<3"]
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+
+[project.optional-dependencies]
+desktop = [
+    "pyobjc-framework-Quartz>=11; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices>=11; sys_platform == 'darwin'",
+    "pyobjc-framework-ScreenCaptureKit>=11; sys_platform == 'darwin'",
+]
+
+[tool.setuptools]
+include-package-data = false
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+openinterleave = ["protocol/templates/*.jinja"]
 
 [tool.ruff]
 line-length = 100

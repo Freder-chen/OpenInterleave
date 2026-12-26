@@ -6,7 +6,7 @@ from openai import AsyncOpenAI
 
 
 class OpenAICompletionsBackend:
-    """Return sampled IDs and the server's stop signal, even when it omits EOS."""
+    """Return token IDs and the stop signal, even if the server skips the end token."""
 
     def __init__(
         self,
@@ -28,7 +28,7 @@ class OpenAICompletionsBackend:
         await self.client.close()
 
     async def tokenize(self, prompt: str | None = None, **options) -> list[int]:
-        """Render chat messages or encode a raw suffix without adding another BOS."""
+        """Encode text or chat messages without adding another start token."""
         if prompt is not None:
             options["prompt"] = prompt
         # vLLM mounts both tokenizer routes one level above the OpenAI base URL.

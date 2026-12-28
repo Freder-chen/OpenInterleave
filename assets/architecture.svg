@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="332" viewBox="0 0 1080 332"
+     role="img" aria-labelledby="title desc">
+  <title id="title">OpenInterleave architecture and example trajectory</title>
+  <desc id="desc">Environment queues user messages, observations and tool results.
+    Runtime listens for events while streaming from vLLM and submits complete
+    tool calls to Environment. In this example, a user correction interrupts generation.
+    The read-only tool continues running and returns its result before the final reply.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .source, .step { font-size: 17px; }
+    .source, .step, .name, .title { fill: #202a36; }
+    .title { font-size: 19px; font-weight: 600; }
+    .paper { fill: #fff; }
+    .node { fill: #f7f9fb; stroke: #ccd4de; stroke-width: 1.4; }
+    .name { font-size: 22px; font-weight: 600; }
+    .label { font-size: 15px; fill: #526173; }
+    .wire { fill: none; stroke: #718093; stroke-width: 1.7; stroke-linejoin: round; stroke-linecap: round; }
+    .line { stroke: #d6dce4; stroke-width: 1.4; }
+    .point { fill: #657589; }
+    .accent { fill: #185bc5; font-weight: 700; }
+    .halo { fill: #e1edff; }
+    @media (prefers-color-scheme: dark) {
+      :root { color-scheme: dark; }
+      .paper { fill: #0d1117; }
+      .source, .step, .name, .title { fill: #e7edf5; }
+      .node { fill: #151b23; stroke: #374352; }
+      .label { fill: #afbdcf; }
+      .wire { stroke: #8f9eb1; }
+      .line { stroke: #343f4d; }
+      .point { fill: #a6b4c6; }
+      .accent { fill: #83b8ff; }
+      .halo { fill: #1c3656; }
+    }
+  </style>
+  <rect class="paper" width="1080" height="332"/>
+
+  <!-- Event sources and tool execution -->
+  <g text-anchor="end">
+    <text class="source" x="157" y="40">User messages</text>
+    <text class="source" x="157" y="78">Observations</text>
+    <text class="source" x="157" y="131">Tools</text>
+  </g>
+  <path class="wire" d="M179 34 H267 M260 28 L267 34 L260 40
+    M179 72 H267 M260 66 L267 72 L260 78
+    M179 114 H267 M260 108 L267 114 L260 120
+    M267 136 H179 M186 130 L179 136 L186 142"/>
+  <g text-anchor="middle">
+    <text class="label" x="223" y="104">results</text>
+    <text class="label" x="223" y="158">run</text>
+  </g>
+
+  <!-- Inference loop -->
+  <g class="node">
+    <rect x="280" y="18" width="184" height="136" rx="9"/>
+    <rect x="576" y="18" width="184" height="136" rx="9"/>
+    <rect x="872" y="18" width="184" height="136" rx="9"/>
+  </g>
+  <g text-anchor="middle">
+    <text class="name" x="372" y="80">Environment</text>
+    <text class="name" x="668" y="80">Runtime</text>
+    <text class="name" x="964" y="80">vLLM</text>
+    <text class="label" x="372" y="108">Event scheduler</text>
+    <text class="label" x="668" y="108">Agent loop</text>
+    <text class="label" x="964" y="108">Model server</text>
+    <path class="wire" d="M477 64 H563 M556 58 L563 64 L556 70
+      M563 108 H477 M484 102 L477 108 L484 114
+      M773 64 H859 M852 58 L859 64 L852 70
+      M859 108 H773 M780 102 L773 108 L780 114"/>
+    <text class="label" x="520" y="51">events</text>
+    <text class="label" x="520" y="132">tool calls</text>
+    <text class="label" x="816" y="51">context</text>
+    <text class="label" x="816" y="132">IDs + text</text>
+  </g>
+
+  <!-- One possible ordering with a read-only tool -->
+  <text class="title" x="24" y="204">Example trajectory</text>
+  <path class="line" d="M232 198 H1056"/>
+  <g text-anchor="middle">
+    <text class="step" x="84" y="245">User prompt</text>
+    <text class="step" x="236" y="245">Tool call</text>
+    <text class="step" x="388" y="245">Thinking</text>
+    <text class="step accent" x="540" y="245">User correction</text>
+    <text class="step" x="692" y="245">Thinking</text>
+    <text class="step" x="844" y="245">Tool result</text>
+    <text class="step" x="996" y="245">Final reply</text>
+  </g>
+  <path class="wire" d="M24 264 H1055 M1047 258 L1055 264 L1047 270"/>
+  <path class="wire" stroke-dasharray="4 5" d="M236 264 V290 Q236 300 246 300 H410
+    M670 300 H834 Q844 300 844 290 V264"/>
+  <text class="label" x="540" y="305" text-anchor="middle">Read-only tool runs in parallel</text>
+  <g class="point">
+    <circle cx="84" cy="264" r="4.5"/>
+    <circle cx="236" cy="264" r="4.5"/>
+    <circle cx="388" cy="264" r="4.5"/>
+    <circle class="halo" cx="540" cy="264" r="11"/>
+    <circle class="accent" cx="540" cy="264" r="6"/>
+    <circle cx="692" cy="264" r="4.5"/>
+    <circle cx="844" cy="264" r="4.5"/>
+    <circle cx="996" cy="264" r="4.5"/>
+  </g>
+</svg>

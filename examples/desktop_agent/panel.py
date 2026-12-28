@@ -1,9 +1,14 @@
-"""Main-thread AppKit controls for the desktop demo."""
+"""Main-thread AppKit controls for the desktop agent."""
+
+import signal
+from functools import cache
 
 import AppKit as A
 import objc
 import Quartz as CG
-from native import SOURCE_TAG
+from PyObjCTools.AppHelper import callAfter, callLater
+
+from . import native
 
 WIDTH, HEIGHT = 432, 74
 HISTORY = 272
@@ -21,6 +26,13 @@ GRAPHITE = color("39434C")
 TEAL = color("286D63")
 AMBER = color("895714")
 RED = color("AC4143")
+MESSAGES = {
+    "user": ("You", TEAL),
+    "reasoning": ("Thinking", MUTED),
+    "reply": ("Assistant", GRAPHITE),
+    "tool": ("Tool", MUTED),
+    "error": ("Error", RED),
+}
 
 
 def agent_event(event):
@@ -35,7 +47,10 @@ def agent_event(event):
         A.NSEventTypeScrollWheel,
     ):
         cg = event.CGEvent()
-        return cg and CG.CGEventGetIntegerValueField(cg, CG.kCGEventSourceUserData) == SOURCE_TAG
+        if cg:
+            return (
+                CG.CGEventGetIntegerValueField(cg, CG.kCGEventSourceUserData) == native.SOURCE_TAG
+            )
     return False
 
 
@@ -98,8 +113,19 @@ class DesktopPanelWindow(A.NSPanel):
     def clicked_(self, sender):
         self.panel.clicked(sender.identifier())
 
+    def controlTextDidBeginEditing_(self, notification):
+        # Keyboard navigation and paste can start editing without a mouse click.
+        self.panel.pause()
+
     def controlTextDidChange_(self, notification):
         self.panel.update_primary()
+
+
+def subview(parent, kind, frame=None, resize=A.NSViewWidthSizable):
+    view = kind.alloc().initWithFrame_(frame or parent.bounds())
+    view.setAutoresizingMask_(resize)
+    parent.addSubview_(view)
+    return view
 
 
 def label(parent, frame, text, size, tint=INK, weight=A.NSFontWeightRegular):
@@ -124,16 +150,82 @@ def rounded(view, radius, fill=None, border=None):
         layer.setBorderColor_(border.CGColor())
 
 
+def set_icon(button, title, symbol):
+    button.setToolTip_(title)
+    button.setAccessibilityLabel_(title)
+    button.setImage_(A.NSImage.imageWithSystemSymbolName_accessibilityDescription_(symbol, title))
+
+
+@cache
+def message_style(kind):
+    """Build each label and its aligned paragraph styles once."""
+    title, tint = MESSAGES[kind]
+    secondary = kind in ("tool", "reasoning")
+    indent = 56
+    style = A.NSMutableParagraphStyle.alloc().init()
+    tab = A.NSTextTab.alloc().initWithTextAlignment_location_options_(
+        A.NSTextAlignmentLeft, indent, {}
+    )
+    style.setTabStops_([tab])
+    style.setHeadIndent_(indent)
+    style.setParagraphSpacingBefore_(6)
+    heading = A.NSAttributedString.alloc().initWithString_attributes_(
+        title + "\t",
+        {
+            A.NSFontAttributeName: A.NSFont.systemFontOfSize_weight_(11, A.NSFontWeightSemibold),
+            A.NSForegroundColorAttributeName: tint,
+            A.NSParagraphStyleAttributeName: style,
+        },
+    )
+    body = {
+        A.NSFontAttributeName: A.NSFont.systemFontOfSize_(12 if secondary else 13),
+        A.NSForegroundColorAttributeName: MUTED if secondary else INK,
+        A.NSParagraphStyleAttributeName: style,
+    }
+    continuation = style.mutableCopy()
+    continuation.setFirstLineHeadIndent_(indent)
+    continuation.setParagraphSpacingBefore_(0)
+    return heading, body, continuation
+
+
 class Panel:
     """Present status and conversation above the user's apps."""
 
     def __init__(self, on_command):
+        self.app = A.NSApplication.sharedApplication()
+        # Keep the foreground app focused while Python.app finishes launching.
+        self.app.setActivationPolicy_(A.NSApplicationActivationPolicyProhibited)
         self.command = on_command
         self.mode = None
         self.expanded = False
         self.hovered = False
         self.expanded_height = HEIGHT + HISTORY
         self.live_range = None
+        self._build_window()
+        self._build_controls()
+        self._build_history()
+        self.update("idle", "OpenInterleave")
+
+    def run(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: callAfter(self.quit))
+        callLater(0.05, self.show)
+        try:
+            self.app.run()
+        finally:
+            self.window.orderOut_(None)
+
+    def quit(self):
+        if self.mode in ("status", "paused", "ready"):
+            self.command("stop")
+        self.app.stop_(None)
+        # AppKit leaves run() only after the next event, including on Ctrl+C.
+        wake = A.NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_(
+            A.NSEventTypeApplicationDefined, (0, 0), 0, 0, 0, None, 0, 0, 0
+        )
+        self.app.postEvent_atStart_(wake, True)
+
+    def _build_window(self):
         window = DesktopPanelWindow.alloc().initWithContentRect_styleMask_backing_defer_(
             A.NSMakeRect(0, 0, WIDTH, HEIGHT),
             A.NSWindowStyleMaskNonactivatingPanel | A.NSWindowStyleMaskResizable,
@@ -162,41 +254,39 @@ class Panel:
         root = A.NSView.alloc().initWithFrame_(window.frame())
         window.setContentView_(root)
         rounded(root, 17, border=color("202933", 0.16))
-        self.glass = glass = A.NSVisualEffectView.alloc().initWithFrame_(root.bounds())
-        glass.setMaterial_(A.NSVisualEffectMaterialSidebar)
-        glass.setBlendingMode_(A.NSVisualEffectBlendingModeBehindWindow)
-        glass.setState_(A.NSVisualEffectStateActive)
-        glass.setAutoresizingMask_(A.NSViewWidthSizable | A.NSViewHeightSizable)
-        root.addSubview_(glass)
-        self.wash = wash = A.NSView.alloc().initWithFrame_(root.bounds())
-        wash.setAutoresizingMask_(A.NSViewWidthSizable | A.NSViewHeightSizable)
-        wash.setWantsLayer_(True)
-        wash.layer().setBackgroundColor_(A.NSColor.whiteColor().CGColor())
-        root.addSubview_(wash)
+        fill = A.NSViewWidthSizable | A.NSViewHeightSizable
+        self.glass = subview(root, A.NSVisualEffectView, resize=fill)
+        self.glass.setMaterial_(A.NSVisualEffectMaterialSidebar)
+        self.glass.setBlendingMode_(A.NSVisualEffectBlendingModeBehindWindow)
+        self.glass.setState_(A.NSVisualEffectStateActive)
+        self.wash = subview(root, A.NSView, resize=fill)
+        rounded(self.wash, 0, A.NSColor.whiteColor())
 
-        self.bar = bar = A.NSView.alloc().initWithFrame_(root.bounds())
-        bar.setAutoresizingMask_(A.NSViewWidthSizable | A.NSViewMinYMargin)
-        root.addSubview_(bar)
+        tracking = (
+            A.NSTrackingMouseEnteredAndExited | A.NSTrackingActiveAlways | A.NSTrackingInVisibleRect
+        )
+        root.addTrackingArea_(
+            A.NSTrackingArea.alloc().initWithRect_options_owner_userInfo_(
+                root.bounds(), tracking, window, None
+            )
+        )
+
+    def _build_controls(self):
+        window = self.window
+        root = window.contentView()
+        self.bar = bar = subview(root, A.NSView, resize=A.NSViewWidthSizable | A.NSViewMinYMargin)
         self.dot = label(bar, ((13, 49), (10, 14)), "●", 8, TEAL)
         self.header = label(
             bar, ((26, 47), (WIDTH - 126, 18)), "", 12, GRAPHITE, A.NSFontWeightMedium
         )
         self.header.setAutoresizingMask_(A.NSViewWidthSizable)
-        self.toggle = self.button(
-            bar, "expand", "Show chat", WIDTH - 94, CONTROLS_Y, 28, MUTED, "chevron.down"
-        )
-        self.stop = self.button(
-            bar, "stop", "Stop", WIDTH - 65, CONTROLS_Y, 28, MUTED, "stop.circle"
-        )
-        self.stop.setToolTip_("Stop task (press Esc twice)")
-        self.button(bar, "quit", "Quit", WIDTH - 36, CONTROLS_Y, 28, MUTED, "xmark")
+        self.toggle = self.button(bar, "expand", "Show chat", WIDTH - 94, "chevron.down")
+        self.stop = self.button(bar, "stop", "Stop", WIDTH - 65, "stop.circle")
+        self.button(bar, "quit", "Quit", WIDTH - 36, "xmark")
 
-        self.input_box = box = A.NSView.alloc().initWithFrame_(((8, 8), (WIDTH - 16, 34)))
-        box.setAutoresizingMask_(A.NSViewWidthSizable)
-        bar.addSubview_(box)
+        self.input_box = box = subview(bar, A.NSView, ((8, 8), (WIDTH - 16, 34)))
         rounded(box, 11, color("FFFFFF", 0.56), color("202933", 0.09))
-        self.input = field = A.NSTextField.alloc().initWithFrame_(((10, 6), (WIDTH - 66, 21)))
-        field.setAutoresizingMask_(A.NSViewWidthSizable)
+        self.input = field = subview(box, A.NSTextField, ((10, 6), (WIDTH - 66, 21)))
         field.setBezeled_(False)
         field.setDrawsBackground_(False)
         field.setFocusRingType_(A.NSFocusRingTypeNone)
@@ -214,16 +304,15 @@ class Panel:
         field.setTarget_(window)
         field.setAction_("clicked:")
         field.cell().setSendsActionOnEndEditing_(False)
-        box.addSubview_(field)
-        self.primary = self.button(
-            box, "primary", "Send", WIDTH - 47, 4, 26, A.NSColor.whiteColor(), "arrow.up"
-        )
+        self.primary = self.button(box, "primary", "Send", WIDTH - 47, "arrow.up", y=4, width=26)
         rounded(self.primary, 13)
-        self.auth = self.button(box, "authorize", "Permissions", WIDTH - 140, 4, 88, AMBER)
-        self.set_permissions("")
+        self.auth = self.button(
+            box, "authorize", "Permissions", WIDTH - 140, y=4, width=88, tint=AMBER
+        )
 
-        scroll = A.NSScrollView.alloc().initWithFrame_(((14, 14), (WIDTH - 28, HISTORY - 22)))
-        self.scroll = scroll
+    def _build_history(self):
+        frame = ((14, 14), (WIDTH - 28, HISTORY - 22))
+        self.scroll = scroll = subview(self.window.contentView(), A.NSScrollView, frame)
         scroll.setDrawsBackground_(False)
         scroll.setHasVerticalScroller_(True)
         scroll.setScrollerStyle_(A.NSScrollerStyleOverlay)
@@ -236,24 +325,13 @@ class Panel:
         log.textContainer().setWidthTracksTextView_(True)
         log.setUsesAdaptiveColorMappingForDarkAppearance_(False)
         scroll.setDocumentView_(log)
-        root.addSubview_(scroll)
-        tracking = (
-            A.NSTrackingMouseEnteredAndExited | A.NSTrackingActiveAlways | A.NSTrackingInVisibleRect
-        )
-        root.addTrackingArea_(
-            A.NSTrackingArea.alloc().initWithRect_options_owner_userInfo_(
-                root.bounds(), tracking, window, None
-            )
-        )
-        self.update("idle", "OpenInterleave")
 
-    def button(self, parent, name, title, x, y, width, tint, symbol=None):
+    def button(self, parent, name, title, x, symbol=None, *, y=CONTROLS_Y, width=28, tint=MUTED):
         button = A.NSButton.buttonWithTitle_target_action_(title, self.window, "clicked:")
         button.setFrame_(((x, y), (width, 26)))
         button.setAutoresizingMask_(A.NSViewMinXMargin)
         button.setIdentifier_(name)
         button.setBordered_(False)
-        button.setToolTip_(title)
         button.setFont_(A.NSFont.systemFontOfSize_weight_(12, A.NSFontWeightMedium))
         button.setContentTintColor_(tint)
         if symbol:
@@ -263,25 +341,37 @@ class Panel:
                     size, A.NSFontWeightMedium
                 )
             )
-            button.setImage_(
-                A.NSImage.imageWithSystemSymbolName_accessibilityDescription_(symbol, title)
-            )
+            set_icon(button, title, symbol)
             button.setImagePosition_(A.NSImageOnly)
+        else:
+            button.setToolTip_(title)
         parent.addSubview_(button)
         return button
 
     def show(self):
+        self.app.setActivationPolicy_(A.NSApplicationActivationPolicyAccessory)
         visible = A.NSScreen.mainScreen().visibleFrame()
         width = self.window.frame().size.width
         self.window.setFrameTopLeftPoint_((A.NSMidX(visible) - width / 2, A.NSMaxY(visible) - 10))
+        self.refresh_permissions()
         self.window.orderFrontRegardless()
 
-    def set_permissions(self, text):
-        self.auth.setHidden_(not text)
-        self.auth.setToolTip_(f"Enable {text}" if text else "")
+    def refresh_permissions(self, previous=None):
+        missing = native.missing_permissions()
+        callLater(2, self.refresh_permissions, missing)
+        if missing == previous:
+            return
+        self.auth.setHidden_(not missing)
+        self.auth.setToolTip_(f"Enable {missing}" if missing else "")
         width = self.input_box.bounds().size.width
-        extra = self.auth.frame().size.width + 4 if text else 0
+        extra = self.auth.frame().size.width + 4 if missing else 0
         self.input.setFrameSize_((width - 50 - extra, 21))
+        if missing and not previous and self.mode == "status":
+            self.command("stop", "Task stopped because permissions changed.")
+        if self.mode == "idle":
+            self.update(
+                "idle", "View only · Check permissions" if missing else "OpenInterleave · Ready"
+            )
 
     def update_background(self):
         # Only the backdrop fades. Keep the text readable and the panel nonactivating.
@@ -303,11 +393,7 @@ class Panel:
             action, title, symbol = "send", "Send", "arrow.up"
         self.primary.setIdentifier_(action)
         self.primary.setEnabled_(has_text or action != "send")
-        self.primary.setToolTip_(title)
-        self.primary.setAccessibilityLabel_(title)
-        self.primary.setImage_(
-            A.NSImage.imageWithSystemSymbolName_accessibilityDescription_(symbol, title)
-        )
+        set_icon(self.primary, title, symbol)
 
     def avoid(self, rect):
         """Move away from a Quartz target, which uses a downward-positive Y axis."""
@@ -358,19 +444,17 @@ class Panel:
         if self.expanded:
             self.scroll.setFrame_(((14, 14), (width - 28, height - HEIGHT - 22)))
             self.scroll.setAutoresizingMask_(A.NSViewWidthSizable | A.NSViewHeightSizable)
-        active = self.mode in ("status", "paused")
+        # A completed reply still has a live session that Stop can clear.
+        active = self.mode in ("status", "paused", "ready")
         self.stop.setHidden_(not active)
         toggle_x = width - (94 if active else 65)
         self.header.setFrameSize_((toggle_x - 32, 18))
         self.toggle.setFrameOrigin_((toggle_x, CONTROLS_Y))
         self.stop.setContentTintColor_(RED if self.mode == "status" else MUTED)
-        toggle_label = "Hide chat" if self.expanded else "Show chat"
-        self.toggle.setToolTip_(toggle_label)
-        self.toggle.setAccessibilityLabel_(toggle_label)
-        self.toggle.setImage_(
-            A.NSImage.imageWithSystemSymbolName_accessibilityDescription_(
-                "chevron.up" if self.expanded else "chevron.down", toggle_label
-            )
+        set_icon(
+            self.toggle,
+            "Hide chat" if self.expanded else "Show chat",
+            "chevron.up" if self.expanded else "chevron.down",
         )
         self.update_primary()
         if self.expanded:
@@ -378,7 +462,6 @@ class Panel:
 
     def pause(self):
         if self.mode == "status":
-            self.update("paused", "Paused")
             self.command("pause")
 
     def clicked(self, name):
@@ -400,21 +483,21 @@ class Panel:
             self.window.makeFirstResponder_(None)
             self.window.orderOut_(None)
             self.window.orderFrontRegardless()
-        if name in ("send", "resume"):
-            self.update("status", "Working...")
-        self.command(name, text)
+        if name == "authorize":
+            native.request_permissions()
+        elif name == "quit":
+            self.quit()
+        else:
+            self.command(name, text)
 
     def update(self, kind, text=""):
-        if kind in ("new_reasoning", "new_reply"):
+        if kind in ("new_reasoning", "new_reply", "idle", "ready", "paused", "user"):
             self.live_range = None
             kind = kind.removeprefix("new_")
-        if kind in ("idle", "paused", "user"):
-            self.live_range = None
-        if kind in ("user", "reasoning", "reply", "tool"):
-            self.record(kind, text)
-            return
-        if kind == "error":
-            self.record(kind, text)
+        if kind in MESSAGES:
+            self.render_message(kind, text)
+            if kind != "error":
+                return
         self.header.setStringValue_(text or "Ready")
         self.header.setToolTip_(text)
         tint = {"error": RED, "paused": AMBER}
@@ -423,50 +506,15 @@ class Panel:
             self.mode = kind
             self.layout(self.expanded or kind == "error")
 
-    def record(self, kind, text):
-        labels = {
-            "user": ("You", TEAL),
-            "reasoning": ("Thinking", MUTED),
-            "reply": ("Assistant", GRAPHITE),
-            "tool": ("Tool", MUTED),
-            "error": ("Error", RED),
-        }
-        title, tint = labels[kind]
+    def render_message(self, kind, text):
         storage = self.log.textStorage()
-        # Align wrapped lines with the text beside the label.
-        indent = 56
-        style = A.NSMutableParagraphStyle.alloc().init()
-        tab = A.NSTextTab.alloc().initWithTextAlignment_location_options_(
-            A.NSTextAlignmentLeft, indent, {}
+        title, body, continuation = message_style(kind)
+        block = title.mutableCopy()
+        block.appendAttributedString_(
+            A.NSAttributedString.alloc().initWithString_attributes_(text.rstrip("\n") + "\n", body)
         )
-        style.setTabStops_([tab])
-        style.setHeadIndent_(indent)
-        style.setParagraphSpacingBefore_(6)
-        block = A.NSMutableAttributedString.alloc().init()
-        secondary = kind in ("tool", "reasoning")
-        for value, font, ink in (
-            (title + "\t", A.NSFont.systemFontOfSize_weight_(11, A.NSFontWeightSemibold), tint),
-            (
-                text.rstrip("\n") + "\n",
-                A.NSFont.systemFontOfSize_(12 if secondary else 13),
-                MUTED if secondary else INK,
-            ),
-        ):
-            block.appendAttributedString_(
-                A.NSAttributedString.alloc().initWithString_attributes_(
-                    value,
-                    {
-                        A.NSFontAttributeName: font,
-                        A.NSForegroundColorAttributeName: ink,
-                        A.NSParagraphStyleAttributeName: style,
-                    },
-                )
-            )
         first_line = block.string().rangeOfString_("\n").location + 1
         if first_line < block.length():
-            continuation = style.mutableCopy()
-            continuation.setFirstLineHeadIndent_(indent)
-            continuation.setParagraphSpacingBefore_(0)
             block.addAttribute_value_range_(
                 A.NSParagraphStyleAttributeName,
                 continuation,

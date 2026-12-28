@@ -1,39 +1,181 @@
-"""Window inspection and interruptible input on the macOS desktop."""
+"""macOS permissions, screen capture, window inspection and interruptible input."""
 
 import asyncio
 import os
+from concurrent.futures import Future
 from pathlib import Path
 
 import AppKit
 import ApplicationServices as AX
 import objc
 import Quartz as CG
+import ScreenCaptureKit as SC
 from CoreFoundation import CFEqual
+from Foundation import NSMutableData
 
-SOURCE_TAG = 0x4F494E54  # Mark our own events so they cannot trigger the user's stop shortcut.
+SOURCE_TAG = 0x4F494E54  # Let the panel ignore input posted by the agent.
+
+
+def _can_control():
+    return AX.AXIsProcessTrusted() and CG.CGPreflightPostEventAccess()
+
+
+def missing_permissions():
+    missing = []
+    if not CG.CGPreflightScreenCaptureAccess():
+        missing.append("Screen Recording")
+    if not _can_control():
+        missing.append("Accessibility")
+    return ", ".join(missing)
+
+
+def request_permissions():
+    if not CG.CGPreflightScreenCaptureAccess():
+        CG.CGRequestScreenCaptureAccess()
+        page = "Privacy_ScreenCapture"
+    elif not _can_control():
+        AX.AXIsProcessTrustedWithOptions({AX.kAXTrustedCheckOptionPrompt: True})
+        page = "Privacy_Accessibility"
+    else:
+        return
+    url = AppKit.NSURL.URLWithString_(
+        "x-apple.systempreferences:com.apple.preference.security?" + page
+    )
+    AppKit.NSWorkspace.sharedWorkspace().openURL_(url)
+
+
+async def _request(method, *args, failure="Screen capture failed. Check Screen Recording access."):
+    """Bridge a one-shot macOS callback to asyncio, including late replies after cancellation."""
+    future = Future()
+
+    def complete(value, error):
+        if not future.set_running_or_notify_cancel():
+            return
+        if error or value is None:
+            future.set_exception(RuntimeError(failure))
+        else:
+            future.set_result(value)
+
+    method(*args, complete)
+    return await asyncio.wait_for(asyncio.wrap_future(future), 10)
+
+
+def _display_bounds(display_id):
+    bounds = CG.CGDisplayBounds(display_id)
+    return {
+        "x": int(bounds.origin.x),
+        "y": int(bounds.origin.y),
+        "width": int(bounds.size.width),
+        "height": int(bounds.size.height),
+    }
+
+
+def display_layout() -> list[dict]:
+    """Global Quartz points, independent of Retina scale and JPEG size."""
+    error, _, count = CG.CGGetActiveDisplayList(0, objc.NULL, None)
+    if error or not count:
+        raise RuntimeError("No active displays found.")
+    error, ids, actual = CG.CGGetActiveDisplayList(count, None, None)
+    if error or actual != count:
+        raise RuntimeError("The display list changed. Check the screens again.")
+    layout = [{"display_id": d, **_display_bounds(d)} for d in sorted(ids)]
+    if any(d["width"] <= 0 or d["height"] <= 0 for d in layout):
+        raise RuntimeError("Invalid display size. Check the screens again.")
+    return layout
+
+
+def _thumbnail(image) -> bytes:
+    """Reduce a local screen sample to a grid of brightness values."""
+    width, height = 48, 27
+    pixels = bytearray(width * height)
+    context = CG.CGBitmapContextCreate(
+        pixels,
+        width,
+        height,
+        8,
+        width,
+        CG.CGColorSpaceCreateDeviceGray(),
+        CG.kCGImageAlphaNone,
+    )
+    CG.CGContextDrawImage(context, ((0, 0), (width, height)), image)
+    return bytes(pixels)
+
+
+def screen_changed(before, after):
+    """Ignore minor pixel noise and small isolated changes such as a blinking caret."""
+    old_layout, old_frames = before
+    layout, frames = after
+    if old_layout != layout:
+        return True
+    return any(
+        sum(abs(a - b) >= 20 for a, b in zip(old, new, strict=True)) >= len(old) * 0.02
+        for old, new in zip(old_frames, frames, strict=True)
+    )
+
+
+async def _image(display, bounds, excluded, preview):
+    # Excluding the entire process also covers popovers opened during capture.
+    with objc.autorelease_pool():
+        source = SC.SCContentFilter.alloc().initWithDisplay_excludingApplications_exceptingWindows_(
+            display, excluded, []
+        )
+        if source is None:
+            raise RuntimeError("Could not exclude the panel from the screenshot.")
+        width, height = bounds["width"], bounds["height"]
+        scale = min(source.pointPixelScale(), (192 if preview else 1600) / max(width, height))
+        config = SC.SCStreamConfiguration.alloc().init()
+        config.setWidth_(round(width * scale))
+        config.setHeight_(round(height * scale))
+        config.setShowsCursor_(not preview)
+
+    image = await _request(
+        SC.SCScreenshotManager.captureImageWithFilter_configuration_completionHandler_,
+        source,
+        config,
+    )
+    with objc.autorelease_pool():
+        if preview:
+            return _thumbnail(image)
+        data = NSMutableData.data()
+        dest = CG.CGImageDestinationCreateWithData(data, "public.jpeg", 1, None)
+        quality = {CG.kCGImageDestinationLossyCompressionQuality: 0.85}
+        CG.CGImageDestinationAddImage(dest, image, quality)
+        if not CG.CGImageDestinationFinalize(dest):
+            raise RuntimeError("Could not encode the screenshot as JPEG.")
+        return bytes(data)
+
+
+async def capture(*, preview=False) -> tuple[list[dict], list[bytes]]:
+    """Return local brightness grids for monitoring or JPEGs for an explicit visual check."""
+    if not CG.CGPreflightScreenCaptureAccess():
+        raise RuntimeError("Allow Screen Recording in System Settings.")
+    layout = display_layout()
+    content = await _request(SC.SCShareableContent.getShareableContentWithCompletionHandler_)
+    with objc.autorelease_pool():
+        excluded = [app for app in content.applications() if app.processID() == os.getpid()]
+        if not excluded:
+            raise RuntimeError("Capture canceled. Could not exclude the panel.")
+        displays = {screen.displayID(): screen for screen in content.displays()}
+    if any(d["display_id"] not in displays for d in layout):
+        raise RuntimeError("Could not access all displays. Try again.")
+    images = await asyncio.gather(
+        *(_image(displays[d["display_id"]], d, excluded, preview) for d in layout)
+    )
+    if display_layout() != layout:
+        raise RuntimeError("The display layout changed during capture. Try again.")
+    return layout, images
 
 
 def get_mouse_position():
     event = CG.CGEventCreate(None)
     if event is None:
-        return {"error": "No macOS desktop session is available."}
+        raise RuntimeError("No macOS desktop session is available.")
     point = CG.CGEventGetLocation(event)
     error, displays, count = CG.CGGetDisplaysWithPoint(point, 1, None, None)
     if error or not count:
-        return {"error": "No active display under the mouse pointer."}
+        raise RuntimeError("No active display under the mouse pointer.")
 
-    bounds = CG.CGDisplayBounds(displays[0])
-    return {
-        "x": point.x,
-        "y": point.y,
-        "unit": "points",
-        "display": {
-            "x": int(bounds.origin.x),
-            "y": int(bounds.origin.y),
-            "width": int(bounds.size.width),
-            "height": int(bounds.size.height),
-        },
-    }
+    return {"x": point.x, "y": point.y, "unit": "points", "display": _display_bounds(displays[0])}
 
 
 def list_windows():
@@ -89,6 +231,8 @@ def _focused():
 
 def element_at(x=None, y=None):
     """Return target identity without reading its text value or selected text."""
+    if not AX.AXIsProcessTrusted():
+        return {}
     if x is None and y is None:
         element = _focused()
     else:
@@ -124,10 +268,8 @@ def get_active_window():
     return next((w for w in list_windows() if w["pid"] == pid), {})
 
 
-async def focus_window(window_id, check):
-    window = next((w for w in list_windows() if w["window_id"] == window_id), None)
-    if not window:
-        raise ValueError("Window is no longer visible")
+async def focus_window(window, check):
+    """Raise the exact window already checked against the last window list."""
     pid = window["pid"]
     app = AX.AXUIElementCreateApplication(pid)
     # AX exposes no public CGWindowID. Never guess between matching windows.
@@ -149,7 +291,7 @@ async def focus_window(window_id, check):
         raise RuntimeError("Could not raise the requested window")
     for _ in range(20):
         await asyncio.sleep(0.05)
-        if get_active_window().get("window_id") == window_id:
+        if get_active_window().get("window_id") == window["window_id"]:
             return
     raise RuntimeError("The requested window did not become active")
 
@@ -208,21 +350,13 @@ async def open_app(path: Path, check):
     url = AppKit.NSURL.fileURLWithPath_(str(path))
     config = AppKit.NSWorkspaceOpenConfiguration.configuration()
     config.setActivates_(True)
-    loop = asyncio.get_running_loop()
-    opened = loop.create_future()
-
-    def completed(app, error):
-        def resolve():
-            if not opened.done():
-                opened.set_result(app if error is None else None)
-
-        if not loop.is_closed():
-            loop.call_soon_threadsafe(resolve)
-
     check()
-    workspace.openApplicationAtURL_configuration_completionHandler_(url, config, completed)
-    if await asyncio.wait_for(opened, 10) is None:
-        raise RuntimeError("Application could not be opened")
+    await _request(
+        workspace.openApplicationAtURL_configuration_completionHandler_,
+        url,
+        config,
+        failure="Application could not be opened",
+    )
 
 
 def _post(event, check=None):
@@ -348,6 +482,11 @@ async def type_text(text, check):
         await asyncio.sleep(0.03)
 
 
+_ACTIONS = {
+    fn.__name__: fn for fn in (mouse_click, mouse_drag, type_text, hotkey, focus_window, open_app)
+}
+
+
 async def perform(name, args, check):
     """Perform one validated action. Releases must still run after a user interruption."""
     check()
@@ -361,17 +500,7 @@ async def perform(name, args, check):
         _post(event, check)
     elif name == "press_key":
         await hotkey([args["key"]], check)
-    elif name == "mouse_click":
-        await mouse_click(**args, check=check)
-    elif name == "mouse_drag":
-        await mouse_drag(**args, check=check)
-    elif name == "type_text":
-        await type_text(**args, check=check)
-    elif name == "hotkey":
-        await hotkey(**args, check=check)
-    elif name == "focus_window":
-        await focus_window(**args, check=check)
-    elif name == "open_app":
-        await open_app(**args, check=check)
+    elif name in _ACTIONS:
+        await _ACTIONS[name](**args, check=check)
     else:
         raise ValueError("Unsupported desktop action")

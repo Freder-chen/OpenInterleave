@@ -39,7 +39,8 @@
         {{- raise_exception('Unexpected content type.') }}
     {%- endif %}
 {%- endmacro %}
-{%- if not messages %}
+{# OpenInterleave continuations can start with a tool result or just the assistant header. #}
+{%- if not continuation and not messages %}
     {{- raise_exception('No messages provided.') }}
 {%- endif %}
 {%- set reasoning_instructions = '' %}
@@ -54,7 +55,7 @@
         {%- set reasoning_instructions = 'Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.' %}
     {%- endif %}
 {%- endif %}
-{%- if tools and tools is iterable and tools is not mapping %}
+{%- if not continuation and tools and tools is iterable and tools is not mapping %}
     {{- '<|im_start|>system\n' }}
     {%- if reasoning_instructions %}
         {{- reasoning_instructions + '\n\n' }}
@@ -73,7 +74,7 @@
         {%- endif %}
     {%- endif %}
     {{- '<|im_end|>\n' }}
-{%- else %}
+{%- elif not continuation %}
     {%- if messages[0].role == 'system' %}
         {%- set content = render_content(messages[0].content, false, true)|trim %}
         {%- if content %}
@@ -96,7 +97,7 @@
         {%- endif %}
     {%- endif %}
 {%- endfor %}
-{%- if ns.multi_step_tool %}
+{%- if not continuation and ns.multi_step_tool %}
     {{- raise_exception('No user query found in messages.') }}
 {%- endif %}
 {%- for message in messages %}
@@ -145,7 +146,7 @@
         {%- endif %}
         {{- '<|im_end|>\n' }}
     {%- elif message.role == "tool" %}
-        {%- if loop.previtem and loop.previtem.role != "tool" %}
+        {%- if (continuation and loop.first) or (loop.previtem and loop.previtem.role != "tool") %}
             {{- '<|im_start|>user' }}
         {%- endif %}
         {{- '\n<tool_response>\n' }}

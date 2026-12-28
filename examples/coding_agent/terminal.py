@@ -1,0 +1,157 @@
+"""Scrollable conversation with a separate, always editable prompt."""
+
+from prompt_toolkit import Application
+from prompt_toolkit.filters import Condition
+from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.layout import Dimension, HSplit, Layout, UIContent, UIControl, Window
+from prompt_toolkit.mouse_events import MouseEventType
+from prompt_toolkit.widgets import Label, TextArea
+from wcwidth import wrap
+
+from openinterleave import Event
+
+MUTED = "fg:ansibrightblack"
+ACCENT = "bold fg:ansicyan"
+
+
+def safe_text(text):
+    # Escape terminal control sequences in model output, file names and diffs.
+    return "".join(c if c.isprintable() or c in "\n\t" else ascii(c)[1:-1] for c in text)
+
+
+def _rows(messages, width):
+    return [
+        (style, row)
+        for style, text in messages
+        for line in safe_text(text).split("\n")
+        for row in wrap(line, width, drop_whitespace=False) or [""]
+    ]
+
+
+class Transcript(UIControl):
+    def __init__(self):
+        self.messages = [(MUTED, "Edits and shell commands run without confirmation.")]
+        self.reply = []
+        self.width = 0
+        self.rows = []
+        self.top = None  # Follow new output until the user scrolls up.
+        self.bottom = self.height = 0
+
+    def append(self, style, text):
+        # Commit the streamed reply before displaying the next event.
+        self.reply.append((style, text))
+        self.messages.extend(self.reply)
+        if self.width:
+            self.rows.extend(_rows(self.reply, self.width))
+        self.reply.clear()
+
+    def event(self, event):
+        if event.role == "observation":
+            self.append(MUTED, event.text)
+        elif event.role == "tool":
+            label = f"[{event.call_id}] {event.name} ({event.status})"
+            if event.status not in ("ok", "running") or event.name in ("apply_patch", "shell"):
+                label += f"\n{event.text}"
+            self.append("fg:ansired" if event.status == "error" else MUTED, label)
+
+    def preview(self, thought, answer):
+        self.reply.clear()
+        if thought:
+            self.reply.append((MUTED, f"Thinking · {thought}"))
+        if answer:
+            self.reply.extend([(ACCENT, "Assistant"), ("", answer)])
+
+    def create_content(self, width, height):
+        if self.width != width:
+            self.width = width
+            self.rows = _rows(self.messages, width)
+        rows = self.rows + _rows(self.reply, width)
+        self.height = height
+        self.bottom = max(0, len(rows) - height)
+        top = self.bottom if self.top is None else min(self.top, self.bottom)
+        visible = rows[top : top + height]
+        return UIContent(
+            get_line=lambda i: [visible[i]], line_count=len(visible), show_cursor=False
+        )
+
+    def scroll(self, delta):
+        top = self.bottom if self.top is None else self.top
+        self.top = max(0, top + delta) if top + delta < self.bottom else None
+
+    def mouse_handler(self, mouse_event):
+        if mouse_event.event_type == MouseEventType.SCROLL_UP:
+            self.scroll(-3)
+        elif mouse_event.event_type == MouseEventType.SCROLL_DOWN:
+            self.scroll(3)
+        else:
+            return NotImplemented
+
+
+async def interact(root, env, stream, trajectory, protocol):
+    chat = Transcript()
+    prompt = TextArea(
+        prompt=[(ACCENT, "› ")], height=Dimension(min=1, max=4), dont_extend_height=True
+    )
+    bindings = KeyBindings()
+
+    @bindings.add("enter")
+    def submit(event):
+        text = prompt.text.strip()
+        if text == "/exit":
+            event.app.exit()
+            return
+        if text:
+            env.user(text)
+            chat.append(ACCENT, f"\n› {text}")
+            chat.top = None
+        prompt.buffer.reset(append_to_history=True)
+
+    @bindings.add("c-c")
+    @bindings.add("c-d", filter=Condition(lambda: not prompt.text))
+    def quit_app(event):
+        event.app.exit()
+
+    @bindings.add("pageup")
+    @bindings.add("pagedown")
+    def page(event):
+        step = max(1, chat.height - 1)
+        chat.scroll(-step if event.key_sequence[0].key == "pageup" else step)
+
+    title = Label(
+        [(ACCENT, "OpenInterleave"), ("", f" · {safe_text(str(root))}")], wrap_lines=False
+    )
+    layout = HSplit(
+        [
+            title,
+            Window(chat),
+            Window(height=1, char="─", style=MUTED),
+            prompt,
+            Label("Enter send   PgUp/PgDn scroll   /exit", style=MUTED, wrap_lines=False),
+        ]
+    )
+    app = Application(
+        layout=Layout(layout, focused_element=prompt),
+        key_bindings=bindings,
+        full_screen=True,
+        mouse_support=True,
+        erase_when_done=True,
+    )
+
+    async def consume():
+        try:
+            async for item in stream:
+                if isinstance(item, Event):
+                    chat.event(item)
+                elif trajectory.reply_text:
+                    chat.preview(*protocol.preview(trajectory.reply_text))
+                app.invalidate()
+        except Exception as error:
+            app.exit(exception=error)
+        else:
+            app.exit()
+
+    def start():
+        # Register after the application resets its tasks so exit joins the stream.
+        app.create_background_task(consume())
+
+    await app.run_async(pre_run=start, set_exception_handler=False)

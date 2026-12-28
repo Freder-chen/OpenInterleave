@@ -1,54 +1,65 @@
 # OpenInterleave
 
-OpenInterleave lets a user message or tool result interrupt a vLLM reply. The model keeps the tokens it has already generated.
+OpenInterleave is a Python runtime for agents that accept new input while generating a reply or running tools.
 
-Tools run in the background. Each result reaches the model as soon as it is ready. If a tool call is invalid, the runtime skips the whole batch and tells the model what went wrong. The model can retry without a fixed limit. The runtime never repeats earlier actions.
+## Design
 
-Both demos need Python 3.10+ and a vLLM server with tokenization, detokenization and completions. Set `model`, `base_url` (ending in `/v1`) and `api_key` in [runtime_demo.py](examples/runtime_demo.py) or [desktop_demo/__main__.py](examples/desktop_demo/__main__.py).
+Runtime streams token IDs and text from vLLM. Tools run concurrently, and Environment delivers each result as it arrives. A user message or tool result interrupts the active stream. Runtime appends the event to the tokens generated so far and resumes generation.
 
-The interface uses English. The model follows the language of your latest message unless you ask for another language.
+![A user interrupts generation while a background read continues.](assets/architecture.svg)
 
-## Qwen models
-
-Both demos default to Qwen3.8. When you change `model`, select the matching protocol in the same file.
-
-| Model | Protocol | Tool calls |
-| --- | --- | --- |
-| Qwen3 | `protocols.Qwen3Protocol` | JSON |
-| Qwen3.5 | `protocols.Qwen3p5Protocol` | Nested tags |
-| Qwen3.6 | `protocols.Qwen3p6Protocol` | Nested tags |
-| Qwen3.8 | `protocols.Qwen3p8Protocol` | Nested tags |
-
-Thinking is on by default. Pass `thinking=False` to the protocol to turn it off.
-
-## Runtime Demo
-
-To start a local server for the default model, run `vllm serve Qwen/Qwen3.8-27B --served-model-name Qwen3.8-27B`.
+## Installation
 
 ```bash
-python -m pip install -e .
-python examples/runtime_demo.py
+# Python 3.10+ · choose one
+pip install -e .             # Runtime only
+pip install -e '.[example]'  # Runtime and all examples
 ```
 
-The demo changes `17 + 25` to `17 + 26` after eight generated tokens. It prints reasoning and replies separately. Expect `Assistant > 43`.
+## Quick start
 
-## Desktop Demo
+Serve `Qwen3.8-27B` with vLLM, then run the code below. The second message arrives after 8 generated tokens.
 
-On macOS 14+, configure a vision model that supports multi-image chat completions in [`__main__.py`](examples/desktop_demo/__main__.py). Edit `SYSTEM` in [session.py](examples/desktop_demo/session.py) to change the desktop instructions.
+```python
+import asyncio
+from contextlib import aclosing
 
-```bash
-python -m pip install -e '.[desktop]'
-python examples/desktop_demo
+from openinterleave import Environment, Event, Runtime, Trajectory
+from openinterleave.backend import OpenAICompletionsBackend
+from openinterleave.protocol import Qwen3p8Protocol
+
+
+async def main():
+    backend = OpenAICompletionsBackend(
+        model="Qwen3.8-27B", base_url="http://localhost:8000/v1"
+    )
+    runtime = Runtime(backend, Qwen3p8Protocol())
+    env = Environment()
+    trajectory = Trajectory()
+
+    env.user("Plan a detailed seven-day trip to Japan.")
+    env.user("Change of plan. Just name the capital of that country.", at=8)
+
+    async with aclosing(backend):
+        async for item in runtime.stream(env, trajectory):
+            if isinstance(item, Event):
+                if item.interrupted:
+                    print(f"Interrupted after {env.model_tokens} tokens")
+                print("User >", item.text)
+
+        _, answer = runtime.protocol.split_reply(trajectory.reply_text or "")
+        print("Assistant >", answer)
+
+
+asyncio.run(main())
 ```
 
-Click **Permissions** and enable Screen Recording, Accessibility and Input Monitoring for the app you used to start the demo. Restart that app if macOS asks.
+## Examples
 
-**The agent controls your real mouse and keyboard without asking for confirmation.** Actions can overlap, run commands, send messages, delete files or make payments. Each visual check sends screenshots of **all active displays** to the model over HTTP by default. The panel is excluded. Keep sensitive content off screen.
+| Example | Run from the repository root |
+| --- | --- |
+| [Flight search](examples/runtime_demo.py) | `python -m examples.runtime_demo` |
+| [Coding agent](examples/coding_agent/README.md) | `python -m examples.coding_agent` |
+| [Desktop agent](examples/desktop_agent/README.md) (macOS 14+) | `python -m examples.desktop_agent` |
 
-- Try "Open TextEdit and type Hello in a new document. Leave it unsaved." Expand the panel to see reasoning, tool calls and replies.
-- Click the input field or **Pause** to pause. Send a new message or click **Resume** to check the screen and continue.
-- Click **Stop** or press Esc twice within one second. This leaves completed actions in place.
-
-## License
-
-OpenInterleave uses the [Apache License 2.0](LICENSE). The Qwen protocols are adapted from [OpenRLHF-Agent](https://github.com/Freder-chen/OpenRLHF-Agent) under the same license. The [chat templates](src/openinterleave/protocol/templates) are copied unchanged.
+[Apache 2.0](LICENSE) · Qwen protocols and templates adapted from [OpenRLHF-Agent](https://github.com/Freder-chen/OpenRLHF-Agent/tree/9cf4e7090706911b4860667edebd43327605fbd6/src/openrlhf_agent/model/protocols).

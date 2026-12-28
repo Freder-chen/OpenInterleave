@@ -1,12 +1,13 @@
 """Tokenization and token-level generation on the same vLLM server."""
 
-from typing import Any
+from collections.abc import AsyncGenerator
+from typing import Any, Dict
 
 from openai import AsyncOpenAI
 
 
 class OpenAICompletionsBackend:
-    """Return token IDs and the stop signal, even if the server skips the end token."""
+    """Stream token IDs and text from the same vLLM request."""
 
     def __init__(
         self,
@@ -35,7 +36,7 @@ class OpenAICompletionsBackend:
         result = await self.client.post(
             "../tokenize",
             body={"model": self.model, "add_special_tokens": False, **options},
-            cast_to=dict[str, Any],
+            cast_to=Dict[str, Any],
         )
         return result["tokens"]
 
@@ -45,18 +46,37 @@ class OpenAICompletionsBackend:
         result = await self.client.post(
             "../detokenize",
             body={"model": self.model, "tokens": token_ids},
-            cast_to=dict[str, Any],
+            cast_to=Dict[str, Any],
         )
         return result["prompt"]
 
     async def generate_tokens(
-        self, token_ids: list[int], *, max_tokens: int, extra_body: dict | None = None
-    ) -> tuple[list[int], bool]:
+        self, token_ids: list[int], *, max_tokens: int | None = None, extra_body: dict | None = None
+    ) -> AsyncGenerator[tuple[list[int], str, str | None], None]:
         response = await self.client.completions.create(
             model=self.model,
             prompt=token_ids,
+            stream=True,
             max_tokens=max_tokens,
-            extra_body=dict(extra_body or {}, add_special_tokens=False, return_token_ids=True),
+            extra_body=dict(
+                extra_body or {},
+                add_special_tokens=False,
+                return_token_ids=True,
+                skip_special_tokens=False,
+            ),
         )
-        choice: Any = response.choices[0]  # vLLM adds token_ids to CompletionChoice.
-        return choice.token_ids, choice.finish_reason == "stop"
+        async with response:
+            async for part in response:
+                if not part.choices:
+                    continue
+                choice = part.choices[0]
+                # A final frame can carry only a finish reason.
+                ids = getattr(choice, "token_ids", None)
+                text = choice.text or ""
+                if text and ids is None:
+                    raise RuntimeError("Expected vLLM to return token_ids with completion text")
+                if ids or text or choice.finish_reason:
+                    yield ids or [], text, choice.finish_reason
+                if choice.finish_reason:
+                    return
+        raise RuntimeError("Completion stream ended without a finish reason")

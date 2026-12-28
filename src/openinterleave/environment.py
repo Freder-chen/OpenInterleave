@@ -1,41 +1,44 @@
-"""Queue user messages and tool results for one session."""
+"""Queue instructions, observations and tool results for one session."""
 
 from __future__ import annotations
 
 import asyncio
 import heapq
-from contextvars import ContextVar
+import json
+from collections.abc import AsyncIterable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from itertools import count
 from typing import Literal
-from weakref import ref
 
-from .tools import Tool
-
-# Child tasks inherit the owner. Cancelled timeout handles must not keep it alive.
-_tool_job: ContextVar[ref | None] = ContextVar("tool_job", default=None)
+from .tools import ToolJobs, Wait
 
 
 @dataclass(frozen=True)
 class Event:
-    role: Literal["user", "tool"]
+    role: Literal["user", "tool", "observation"]
     text: str
     call_id: str | None = None
     name: str | None = None
-    status: Literal["ok", "timeout", "cancelled", "error"] = "ok"
+    status: Literal["running", "ok", "timeout", "cancelled", "error"] = "ok"
     scheduled_at: int | None = None
     interrupted: bool = False
 
     def __post_init__(self):
         if not isinstance(self.text, str):
             raise TypeError("Expected a text event")
-        if self.status not in ("ok", "timeout", "cancelled", "error"):
+        if self.status not in ("ok", "timeout", "cancelled", "error") and not (
+            self.role == "tool" and self.status == "running"
+        ):
             raise ValueError("Unknown event status")
         if self.role == "user":
             if self.status != "ok":
-                raise ValueError("Only tools can report failures")
+                raise ValueError("A user instruction cannot report a tool or source failure")
             if not self.text.strip() or self.call_id is not None or self.name is not None:
                 raise ValueError("A user event requires nonempty text and no tool fields")
+        elif self.role == "observation":
+            if not isinstance(self.name, str) or not self.name.strip() or self.call_id is not None:
+                raise ValueError("An observation requires a source name and no call ID")
         elif self.role != "tool" or not all(
             isinstance(item, str) and item.strip() for item in (self.call_id, self.name)
         ):
@@ -45,22 +48,36 @@ class Event:
 class Environment:
     """One session. Interactive sessions wait for input between turns until closed."""
 
-    def __init__(self, tools=(), *, interactive: bool = False, timeout=15.0):
-        self.tools = {t.function["name"]: t for t in tools}
+    def __init__(
+        self,
+        tools=(),
+        *,
+        interactive: bool = False,
+        compact_after_tokens: int | None = None,
+    ):
+        if compact_after_tokens is not None and (
+            type(compact_after_tokens) is not int or compact_after_tokens < 0
+        ):
+            raise ValueError("compact_after_tokens must be a nonnegative integer or None")
+        self.tools = {tool.name: tool for tool in tools}
+        self.schemas = [{"type": "function", "function": t.function} for t in self.tools.values()]
         self.interactive = interactive
-        self.timeout = timeout
+        self.compact_after_tokens = compact_after_tokens
         self._wake = asyncio.Event()
+        self._interrupted = False
+        self._waiting = False
+        self.paused = False
         self._queue: list[tuple[int, int, Event]] = []
+        self._observations: dict[str, Event] = {}
+        self._last_observed: dict[str, Event] = {}
+        self._tasks: dict[asyncio.Task, Literal["required", "optional", "cancelled"]] = {}
+        self._has_user = False
         self._order = count()
-        self._jobs: set[asyncio.Task[None]] = set()
-        self._call_ids = count(1)
+        self._ids = count(1)
+        self._jobs = ToolJobs(self._publish)
         self.action_retries = 0
         self.model_tokens = 0
         self.finish_reason: str | None = None
-
-    @property
-    def schemas(self):
-        return [{"type": "function", "function": t.function} for t in self.tools.values()]
 
     def emit(self, event: Event, *, at: int | None = None):
         """Queue an event now or when the model reaches token count 'at'."""
@@ -73,121 +90,261 @@ class Environment:
         at = self.model_tokens if event.scheduled_at is None else event.scheduled_at
         if type(at) is not int or at < self.model_tokens:
             raise ValueError("Event position must be an integer at or after the current position")
+        if event.role == "observation" and event.name and at == self.model_tokens:
+            # Hold only the latest snapshot per source, including while paused.
+            previous = self._observations.get(event.name) or self._last_observed.get(event.name)
+            if event != previous:
+                self._observations[event.name] = event
+                if self._has_user:
+                    self._wake.set()
+            return
         heapq.heappush(self._queue, (at, next(self._order), event))
         if at == self.model_tokens:
-            self._wake.set()
+            self._interrupt(actions=event.role == "user")
+
+    def _interrupt(self, *, actions=True):
+        """Interrupt the response stream. User updates also cancel actions."""
+        self._wake.set()
+        closing = self.finish_reason is not None
+        if actions:
+            self._interrupted = True
+            self._jobs.cancel(closing=closing)
+        for task, state in self._tasks.items():
+            if state == "optional" or (closing and task is not asyncio.current_task()):
+                self._cancel(task)
+
+    def _cancel(self, task):
+        if task in self._tasks and self._tasks[task] != "cancelled":
+            self._tasks[task] = "cancelled"
+            task.cancel()
 
     def user(self, text: str, *, at: int | None = None):
         self.emit(Event("user", text, scheduled_at=at))
 
-    def poll(self, chunk: list[int] | None = None) -> list[Event]:
-        """Pass each sampled chunk once. A plain poll only drains ready input."""
+    def observe(self, source: str, text: str):
+        """Publish a snapshot. Observations are data and never start a session."""
+        self.emit(Event("observation", text, name=source))
+
+    def watch(self, source: str, snapshots: AsyncIterable[str]) -> asyncio.Task:
+        """Feed an asynchronous source until it ends or the session closes."""
+        if self.finish_reason is not None:
+            raise RuntimeError("Session closed")
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("Expected a source name")
+
+        async def consume():
+            try:
+                items = aiter(snapshots)
+                async with AsyncExitStack() as stack:
+                    if close := getattr(items, "aclose", None):
+                        stack.push_async_callback(close)
+                    async for text in items:
+                        if self.finish_reason is not None:
+                            break
+                        self.observe(source, text)
+                        await asyncio.sleep(0)
+            except Exception as exc:  # noqa: BLE001 - keep the other sources running
+                if self.finish_reason is None:
+                    message = f"Source stopped ({type(exc).__name__})"
+                    self.emit(Event("observation", message, name=source, status="error"))
+
+        return self._start(consume(), name=f"watch:{source}")
+
+    def _start(self, work, *, name=None, optional=False):
+        task = asyncio.create_task(work, name=name)
+        self._tasks[task] = "optional" if optional else "required"
+        task.add_done_callback(self._tasks.pop)
+        return task
+
+    async def request(self, work, *, optional=False):
+        """Discard interrupted stream reads. Finish encoding and compaction unless closed."""
+        task = self._start(work, optional=optional)
+        if self.finish_reason is not None or (optional and not self.can_generate):
+            self._cancel(task)
+        try:
+            # A cancelled child is distinct from a cancelled stream consumer.
+            await asyncio.wait((task,))
+        except asyncio.CancelledError:
+            self._cancel(task)
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        if self.finish_reason is not None or (optional and not self.can_generate):
+            if not task.cancelled():
+                task.exception()  # Consume failures from a superseded request.
+            return None
+        return task.result()
+
+    def pause(self):
+        """Interrupt generation. Reads may finish while paused."""
+        if self.finish_reason is None and not self.paused:
+            self.paused = True
+            self._interrupt()
+
+    def resume(self):
+        """Continue the same stream with any queued input."""
+        self.paused = False
+        self._wake.set()
+
+    async def receive(
+        self, chunk: list[int] | None = None, *, idle=False, boundary=True
+    ) -> list[Event] | None:
+        """Return ready input, or None when an idle one-shot session is done."""
+        if chunk is None and self._jobs:
+            # Let ready tools run before committing the next reply.
+            await asyncio.sleep(0)
+        while self.finish_reason is None:
+            self._wake.clear()
+            if self.paused or (chunk is None and self._jobs.publishing):
+                await self._wake.wait()
+                continue
+            events = self._poll(chunk, boundary=idle or boundary)
+            chunk = None
+            if events or (not idle and self.can_generate):
+                return events
+            if self.action_retries > 1 and not self.interactive:
+                await self.close(reason="invalid_action")
+                return []
+            if not self.tools_running:
+                if self._has_user:
+                    self.on_idle()
+                if not self.interactive:
+                    return None
+            await self._wake.wait()
+        return []
+
+    def on_idle(self):
+        """Display the final answer before waiting for input or ending the session."""
+
+    def _poll(self, chunk: list[int] | None = None, *, boundary=True) -> list[Event]:
+        """Advance the clock once per sampled chunk and drain ready input."""
+        previous = self.model_tokens
         if chunk:
             self.model_tokens += len(chunk)
-        if self.finish_reason is not None:
-            return []
         events = []
         while self._queue and self._queue[0][0] <= self.model_tokens:
-            events.append(heapq.heappop(self._queue)[2])
-        if any(event.role == "user" for event in events):
-            self.action_retries = 0
-        self._wake.clear()
+            at, _, event = heapq.heappop(self._queue)
+            if event.role == "observation" and event.name:
+                self._observations[event.name] = event
+                boundary = True
+                continue
+            events.append(event)
+            if event.status != "running":
+                self._waiting = False
+            if event.role == "user":
+                self._has_user = True
+                self.action_retries = 0
+                if at > previous:
+                    self._interrupt()
+        self._interrupted = False
+        if not self.can_generate:
+            return events
+        if self._jobs and (chunk is None or events):
+            events.extend(self.pending_reads(announce=True))
+        # Coalesce snapshots until the model can act on them.
+        if self._observations and self._has_user and (events or boundary):
+            for name, event in self._observations.items():
+                if self._last_observed.get(name) != event:
+                    self._last_observed[name] = event
+                    events.append(event)
+            self._observations.clear()
         return events
 
-    def decode_limit(self, chunk_size: int) -> int:
-        """Stop at the next scheduled event, even inside a chunk."""
-        if self.finish_reason is not None:
+    def decode_limit(self) -> int | None:
+        """Zero blocks decoding, None streams freely, a positive limit stops at an event."""
+        if self.finish_reason is not None or self.paused or self._interrupted:
             return 0
-        if not self._queue:
-            return chunk_size
-        return min(chunk_size, self._queue[0][0] - self.model_tokens)
+        if self._waiting or self._jobs.cleanup or self.action_retries > 1:
+            return 0
+        return self._queue[0][0] - self.model_tokens if self._queue else None
+
+    @property
+    def can_generate(self) -> bool:
+        return self.decode_limit() != 0
 
     @property
     def tools_running(self) -> bool:
-        return any(not job.done() for job in self._jobs)
+        return bool(self._jobs)
 
-    @property
-    def pending(self) -> bool:
-        """An idle session can wait for live input or an outstanding tool."""
-        if self.finish_reason is not None:
-            return False
-        return self.interactive or self._wake.is_set() or self.tools_running
+    def pending_reads(self, *, announce=False) -> list[Event]:
+        """List reusable reads or announce new ones once."""
+        return list(self._jobs.pending(reads_only=True, announce=announce))
 
-    async def wait(self):
-        """Wait without consuming input. The next poll retrieves the full batch."""
-        await self._wake.wait()
+    def pending_calls(self) -> list[Event]:
+        """Include actions still running when another tool has returned."""
+        return list(self._jobs.pending())
 
     def can_dispatch(self, events: list[Event]) -> bool:
-        """Skip old tool calls when the user sends a new message."""
-        return not any(event.role == "user" for event in events)
+        """New input takes precedence even while the previous stream is closing."""
+        return self.finish_reason is None and not any(
+            e.role != "observation" and e.status != "running" for e in events
+        )
 
     def invalid_action(self, error: ValueError) -> Event:
-        """Return the rejection to the model without replaying any prior calls."""
+        """Allow one correction, then wait for a new user instruction."""
         self.action_retries += 1
+        advice = (
+            "Fix the call or answer in plain text. Do not repeat earlier actions."
+            if self.action_retries == 1
+            else "Correction failed. Stop until the user sends a new instruction."
+        )
         return Event(
             "tool",
-            f"No tools ran for this reply ({error}). "
-            "Fix the call format or arguments, or answer in plain text. "
-            "Do not repeat earlier actions.",
+            f"No tools ran for this reply ({error}). {advice}",
             f"retry_{self.action_retries}",
             "invalid_action",
             "error",
         )
 
     def submit(self, calls: list[tuple[str, dict]]) -> list[str]:
-        """Start validated calls in the background. Results arrive in completion order."""
+        """Validate the whole reply before changing session state or starting tools."""
         if self.finish_reason is not None:
             raise RuntimeError("Session closed")
+        reads = {(e.name, e.text) for e in self.pending_reads()}
+        ready = []
         for name, arguments in calls:
-            if name not in self.tools:
+            tool = self.tools.get(name)
+            if tool is None:
                 raise ValueError(f"Unknown tool {name!r}. Available tools: {', '.join(self.tools)}")
             try:
-                Tool.validate_arguments(self.tools[name].function, arguments)
+                tool.validate_arguments(arguments)
+                key = json.dumps(arguments, sort_keys=True, ensure_ascii=False)
             except (TypeError, ValueError) as error:
                 raise ValueError(f"{name}: {error}") from error
+            if tool.read_only:
+                if (name, key) in reads:
+                    continue
+                reads.add((name, key))
+            elif self.paused:
+                raise RuntimeError("Cannot start an action while paused")
+            ready.append((tool, arguments, key))
 
-        ids = [f"call_{next(self._call_ids)}" for _ in calls]
-        for call_id, (name, arguments) in zip(ids, calls, strict=True):
-            job = asyncio.create_task(self._run_tool(self.tools[name], call_id, arguments))
-            self._jobs.add(job)
-            job.add_done_callback(self._jobs.discard)
+        ids = []
+        for tool, arguments, key in ready:
+            call_id = f"call_{next(self._ids)}"
+            ids.append(call_id)
+            if isinstance(tool, Wait):
+                # Waiting is a session decision. It never produces its own result.
+                self._waiting = True
+            else:
+                event = Event("tool", key, call_id, tool.name, "running")
+                self._jobs.start(event, tool, arguments)
+        self.action_retries = 0
         return ids
 
-    async def _run_tool(self, tool: Tool, call_id: str, arguments: dict):
-        async def invoke():
-            # A sibling can close the session before wait_for starts this coroutine.
-            if self.finish_reason is not None:
-                raise asyncio.CancelledError
-            return await tool.call(arguments)
-
-        token = _tool_job.set(ref(asyncio.current_task()))
-        status = "ok"
-        try:
-            result = await asyncio.wait_for(invoke(), self.timeout)
-        except asyncio.TimeoutError:
-            status, result = "timeout", "Tool timed out"
-        except asyncio.CancelledError:
-            if self.finish_reason is not None:
-                raise
-            status, result = "cancelled", "Tool cancelled"
-        except Exception as error:  # noqa: BLE001 - report tool errors without exposing arguments
-            status, result = "error", f"Tool failed: {type(error).__name__}"
-        finally:
-            _tool_job.reset(token)
-        if self.finish_reason is not None:
-            return
-        self.emit(Event("tool", result, call_id, tool.function["name"], status))
+    def _publish(self, event):
+        if self.finish_reason is None:
+            self.emit(event)
 
     async def close(self, *, reason: str | None = None) -> None:
         """Wake waiters, release queued input and cancel live work."""
-        owner = _tool_job.get()
-        current = owner() if owner else None
         if self.finish_reason is None:
             self.finish_reason = reason or "closed"
             self._queue.clear()
-            self._wake.set()
-            for job in self._jobs - {current}:
-                job.cancel()
-        # Concurrent callers can wait for cleanup without cancelling each other's work.
-        if self._jobs and current not in self._jobs:
-            await asyncio.wait(self._jobs)
+            self._observations.clear()
+            self._last_observed.clear()
+            self.paused = False
+            self._interrupt()
+        if asyncio.current_task() not in self._tasks:
+            await self._jobs.join()
+            if self._tasks:
+                await asyncio.wait(self._tasks)

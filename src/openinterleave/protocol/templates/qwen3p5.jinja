@@ -40,10 +40,11 @@
         {{- raise_exception('Unexpected content type.') }}
     {%- endif %}
 {%- endmacro %}
-{%- if not messages %}
+{# OpenInterleave continuations can contain only the assistant header. #}
+{%- if not continuation and not messages %}
     {{- raise_exception('No messages provided.') }}
 {%- endif %}
-{%- if tools and tools is iterable and tools is not mapping %}
+{%- if not continuation and tools and tools is iterable and tools is not mapping %}
     {{- '<|im_start|>system\n' }}
     {{- "# Tools\n\nYou have access to the following functions:\n\n<tools>" }}
     {%- for tool in tools %}
@@ -59,7 +60,7 @@
         {%- endif %}
     {%- endif %}
     {{- '<|im_end|>\n' }}
-{%- else %}
+{%- elif not continuation %}
     {%- if messages[0].role == 'system' %}
         {%- set content = render_content(messages[0].content, false, true)|trim %}
         {{- '<|im_start|>system\n' + content + '<|im_end|>\n' }}

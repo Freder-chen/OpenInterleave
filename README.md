@@ -20,14 +20,14 @@ pip install -e '.[example]'  # Runtime and all examples
 
 ## Quick start
 
-Serve `Qwen3.8-27B` with [vLLM 0.32.0+](https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/renderers/params.py#L208-L220).
+Serve `DeepSeek-V4.1-Flash-1214` with [vLLM](https://github.com/vllm-project/vllm).
 
 ```python
 import asyncio
 
 from openinterleave import Environment, Event, Runtime, Trajectory
 from openinterleave.backend import VLLMBackend
-from openinterleave.protocol import Qwen3p8Protocol
+from openinterleave.protocol import create_protocol
 
 
 async def main():
@@ -37,8 +37,12 @@ async def main():
     env.user("Plan a detailed seven-day trip to Japan.")
     env.user("Change of plan. Just name the capital of that country.", at=8)
 
-    async with VLLMBackend(model="Qwen3.8-27B", base_url="http://localhost:8000/v1") as backend:
-        runtime = Runtime(backend, Qwen3p8Protocol())
+    async with VLLMBackend(
+        model="DeepSeek-V4.1-Flash-1214",
+        base_url="http://localhost:8000/v1",
+        api_key="EMPTY",
+    ) as backend:
+        runtime = Runtime(backend, create_protocol("deepseek-v4.1", effort="low"))
         async for item in runtime.stream(env, trajectory):
             if isinstance(item, Event):
                 if item.interrupted:
@@ -57,7 +61,7 @@ asyncio.run(main())
 | Example | Run from the repository root |
 | --- | --- |
 | [Flight search](examples/runtime_demo.py) | `python -m examples.runtime_demo` |
-| [Coding agent](examples/coding_agent/README.md) | `python -m examples.coding_agent` |
-| [Desktop agent](examples/desktop_agent/README.md) (macOS 14+) | `python -m examples.desktop_agent` |
+| [Coding agent](examples/coding_agent/README.md) | `python -m examples.coding_agent --help` |
+| [Desktop agent](examples/desktop_agent/README.md) (macOS 14+) | `python -m examples.desktop_agent --help` |
 
 [Apache 2.0](LICENSE) · Qwen protocols and templates adapted from [OpenRLHF-Agent](https://github.com/Freder-chen/OpenRLHF-Agent/tree/9cf4e7090706911b4860667edebd43327605fbd6/src/openrlhf_agent/model/protocols). DeepSeek V4.1 prompt formatting adapted from [vLLM](https://github.com/vllm-project/vllm/blob/main/vllm/tokenizers/deepseek_v41_encoding.py).

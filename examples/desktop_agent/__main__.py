@@ -1,5 +1,8 @@
 """Run the macOS panel on the main thread and an interactive agent on a worker."""
 
+from __future__ import annotations
+
+import argparse
 import asyncio
 import platform
 import sys
@@ -8,19 +11,18 @@ from contextlib import aclosing
 from threading import Event as Flag
 from threading import Thread
 
-if sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0]) < 14:
-    raise SystemExit("The desktop agent requires macOS 14 or later.")
-
-import ApplicationServices as AX
-import objc
-from PyObjCTools.AppHelper import callAfter
-
 from openinterleave import CompactionError, ContextTooLongError, Event, Runtime, Trajectory
 from openinterleave.backend import VLLMBackend
-from openinterleave.protocol import Qwen3p8Protocol
+from openinterleave.protocol import PROTOCOLS, create_protocol
 
-from .environment import DesktopEnvironment
-from .panel import Panel
+SUPPORTED = sys.platform == "darwin" and int(platform.mac_ver()[0].split(".")[0]) >= 14
+if SUPPORTED:
+    import ApplicationServices as AX
+    import objc
+    from PyObjCTools.AppHelper import callAfter
+
+    from .environment import DesktopEnvironment
+    from .panel import Panel
 
 SYSTEM = """
 You are a macOS desktop assistant. Answer directly when you can.
@@ -48,8 +50,25 @@ Reply in the language of the user's latest request unless they ask for another l
 
 
 def main():
+    parser = argparse.ArgumentParser(
+        prog="python -m examples.desktop_agent", description=__doc__, allow_abbrev=False
+    )
+    parser.add_argument("--model", required=True, help="Model name served by vLLM")
+    parser.add_argument("--protocol", required=True, choices=PROTOCOLS)
+    parser.add_argument("--base-url", required=True, help="vLLM URL ending in /v1")
+    parser.add_argument("--api-key", required=True, help="vLLM API key")
+    parser.add_argument("--thinking", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--effort", help="Reasoning effort for the selected protocol")
+    args = parser.parse_args()
+
+    protocol = create_protocol(
+        args.protocol, system=SYSTEM, thinking=args.thinking, effort=args.effort
+    )
+
+    if not SUPPORTED:
+        parser.error("The desktop agent requires macOS 14 or later.")
     AX.AXUIElementSetMessagingTimeout(AX.AXUIElementCreateSystemWide(), 0.4)
-    session = Session()
+    session = Session(args, protocol)
     panel = Panel(session.command)
     session.start(panel)
     try:
@@ -62,7 +81,9 @@ def main():
 class Session:
     """Accept panel commands immediately and process them in order on the worker."""
 
-    def __init__(self):
+    def __init__(self, args, protocol):
+        self.args = args
+        self.protocol = protocol
         # A fresh cancellation flag identifies each conversation, even during model lookup.
         self.current: Flag | None = None
         self.sent = 0
@@ -203,12 +224,13 @@ class Session:
 
     async def run(self, cancelled, pending):
         try:
+            args = self.args
             async with VLLMBackend(
-                model="Qwen3.8-27B", base_url="http://localhost:8000/v1"
+                model=args.model, base_url=args.base_url, api_key=args.api_key
             ) as backend:
                 if cancelled.is_set():
                     return
-                runtime = Runtime(backend, Qwen3p8Protocol(system=SYSTEM))
+                runtime = Runtime(backend, self.protocol)
                 self.env = env = DesktopEnvironment(self, cancelled, backend)
                 for command, text in pending:
                     env.accept(command, text)

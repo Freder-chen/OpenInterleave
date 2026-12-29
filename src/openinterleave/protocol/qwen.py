@@ -85,6 +85,7 @@ class _QwenProtocol(ModelProtocol):
     """Shared Qwen turn boundaries, reasoning and tool handling."""
 
     system_template: Template
+    effort: str | None = None
     _trim = True
     _requires_user = True
     _calls = staticmethod(_nested_calls)
@@ -130,7 +131,7 @@ class _QwenProtocol(ModelProtocol):
                 raise ValueError("No user query found in messages.")
             parts.append(
                 self.system_template.render(
-                    system=_escape(self.system), tools=tools, thinking=self.thinking
+                    system=_escape(self.system), tools=tools, effort=self.effort
                 )
             )
 
@@ -226,3 +227,9 @@ class Qwen3p6Protocol(_QwenProtocol):
 
 class Qwen3p8Protocol(_QwenProtocol):
     system_template = templates.get_template("qwen3p8.jinja")
+
+    def __init__(self, *, system: str = "", thinking: bool = True, effort: str = "xhigh"):
+        if effort not in ("low", "medium", "xhigh"):
+            raise ValueError("Qwen3.8 effort must be low, medium or xhigh")
+        super().__init__(system=system, thinking=thinking)
+        self.effort = effort if thinking else None

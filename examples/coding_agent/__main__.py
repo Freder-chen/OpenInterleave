@@ -8,7 +8,7 @@ from openai import APIError
 
 from openinterleave import Runtime, ToolError, Wait
 from openinterleave.backend import VLLMBackend
-from openinterleave.protocol import Qwen3p8Protocol
+from openinterleave.protocol import PROTOCOLS, create_protocol
 
 from .terminal import interact
 from .tools import ApplyPatch, ReadFile, Search, Shell
@@ -32,7 +32,18 @@ async def main():
     parser.add_argument(
         "repo", nargs="?", default=".", help="Git worktree (default: current directory)"
     )
+    parser.add_argument("--model", required=True, help="Model name served by vLLM")
+    parser.add_argument("--protocol", required=True, choices=PROTOCOLS)
+    parser.add_argument("--base-url", required=True, help="vLLM URL ending in /v1")
+    parser.add_argument("--api-key", required=True, help="vLLM API key")
+    parser.add_argument("--thinking", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--effort", help="Reasoning effort for the selected protocol")
     args = parser.parse_args()
+
+    protocol = create_protocol(
+        args.protocol, system=SYSTEM, thinking=args.thinking, effort=args.effort
+    )
+
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         parser.error("The coding agent requires an interactive terminal.")
 
@@ -41,8 +52,10 @@ async def main():
     except (OSError, ToolError):
         parser.error("Expected a Git worktree.")
 
-    async with VLLMBackend(model="Qwen3.8-27B", base_url="http://localhost:8000/v1") as backend:
-        runtime = Runtime(backend, Qwen3p8Protocol(system=SYSTEM))
+    async with VLLMBackend(
+        model=args.model, base_url=args.base_url, api_key=args.api_key
+    ) as backend:
+        runtime = Runtime(backend, protocol)
         tools = [
             ReadFile(workspace),
             Search(workspace),

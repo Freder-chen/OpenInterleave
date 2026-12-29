@@ -74,7 +74,7 @@ class Environment:
         self._has_user = False
         self._order = count()
         self._jobs = ToolJobs(self._publish)
-        # A completed call can still have its result queued during compaction.
+        # Retain each call until delivery, or until encoding if a summary may need it.
         self.unreported_calls: dict[str, Event] = {}
         self.call_count = 0
         self.action_retries = 0
@@ -87,12 +87,14 @@ class Environment:
             raise RuntimeError("Session closed")
         if not isinstance(event, Event):
             raise TypeError("Expected an Event")
+        if event.status == "running":
+            raise ValueError("Only ToolJobs can announce running tools")
         if at is not None:
             event = replace(event, scheduled_at=at)
         at = self.model_tokens if event.scheduled_at is None else event.scheduled_at
         if type(at) is not int or at < self.model_tokens:
             raise ValueError("Event position must be an integer at or after the current position")
-        if event.role == "observation" and event.name and at == self.model_tokens:
+        if event.role == "observation" and at == self.model_tokens:
             # A snapshot can inform a turn, but it cannot start one.
             self._observations[event.name] = event
             return
@@ -180,8 +182,9 @@ class Environment:
 
     def resume(self):
         """Continue the same stream with any queued input."""
-        self.paused = False
-        self._wake.set()
+        if self.paused:
+            self.paused = False
+            self._wake.set()
 
     async def receive(
         self, chunk: list[int] | None = None, *, idle=False, boundary=True
@@ -223,13 +226,14 @@ class Environment:
         events = []
         while self._queue and self._queue[0][0] <= self.model_tokens:
             at, _, event = heapq.heappop(self._queue)
-            if event.role == "observation" and event.name:
+            if event.role == "observation":
                 self._observations[event.name] = event
                 boundary = True
                 continue
             events.append(event)
-            if event.status != "running":
-                self._waiting = False
+            self._waiting = False
+            if event.call_id and not self.compact_after_tokens:
+                self.unreported_calls.pop(event.call_id, None)
             if event.role == "user":
                 self._has_user = True
                 self.action_retries = 0
@@ -305,6 +309,9 @@ class Environment:
         """Validate the whole reply before changing session state or starting tools."""
         if self.finish_reason is not None:
             raise RuntimeError("Session closed")
+        if not calls:
+            self.action_retries = 0
+            return []
         pending = {(event.name, event.text) for event in self.pending_calls()}
         ready = []
         for name, arguments in calls:
@@ -323,10 +330,10 @@ class Environment:
                 continue
             if tool.read_only:
                 pending.add((name, key))
-            ready.append((tool, arguments, key))
+            ready.append((tool, key))
 
         ids = []
-        for tool, arguments, key in ready:
+        for tool, key in ready:
             self.call_count += 1
             call_id = f"call_{self.call_count}"
             ids.append(call_id)
@@ -335,9 +342,8 @@ class Environment:
                 self._waiting = True
             else:
                 event = Event("tool", key, call_id, tool.name, "running")
-                if self.compact_after_tokens:
-                    self.unreported_calls[call_id] = event
-                self._jobs.start(event, tool, arguments)
+                self.unreported_calls[call_id] = event
+                self._jobs.start(event, tool)
         self.action_retries = 0
         return ids
 

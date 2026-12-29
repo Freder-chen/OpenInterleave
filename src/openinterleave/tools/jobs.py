@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
@@ -60,18 +61,17 @@ class ToolJobs:
         owner = _tool_job.get()
         return owner() if owner else None
 
-    def start(self, event, tool, arguments):
+    def start(self, event, tool):
         call = _Call(event, "read" if tool.read_only else "queued")
-        job = asyncio.create_task(self._run_tool(call, tool, arguments))
+        job = asyncio.create_task(self._run_tool(call, tool))
         self.tasks[job] = call
         job.add_done_callback(self._finish_tool)
 
     def cancel(self, *, closing=False):
         """Updates cancel actions. Only closing the session cancels reads."""
+        owner = self.current if closing else None
         for job, call in self.tasks.items():
-            if job in self.cleanup or (call.phase == "read" and not closing):
-                continue
-            if closing and job is self.current:
+            if job is owner or job in self.cleanup or (call.phase == "read" and not closing):
                 continue
             if job.cancel() and call.phase == "acting":
                 self.cleanup.add(job)
@@ -81,7 +81,7 @@ class ToolJobs:
         if self.tasks and self.current not in self.tasks:
             await asyncio.wait(self.tasks)
 
-    async def _run_tool(self, call: _Call, tool, arguments: dict):
+    async def _run_tool(self, call: _Call, tool):
         _tool_job.set(ref(asyncio.current_task()))
         if call.phase == "queued":
             # Only an interrupted action's cleanup can delay a new action.
@@ -89,7 +89,7 @@ class ToolJobs:
                 await asyncio.wait(self.cleanup)
             call.phase = "acting"
         try:
-            result = await tool.call(arguments)
+            result = await tool.call(json.loads(call.event.text))
             if not isinstance(result, str):
                 raise ToolError("Tool.call must return text")
             return "ok", result

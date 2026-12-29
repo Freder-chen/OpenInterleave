@@ -1,9 +1,10 @@
 """Tokenization and token-level generation on vLLM 0.32.0 or later."""
 
 from collections.abc import AsyncGenerator
-from typing import Any, Dict
+from typing import Any
 
 from openai import AsyncOpenAI
+from typing_extensions import Self
 
 
 class VLLMBackend:
@@ -27,7 +28,7 @@ class VLLMBackend:
             max_retries=0,
         )
 
-    async def __aenter__(self) -> "VLLMBackend":
+    async def __aenter__(self) -> Self:
         try:
             models = await self.client.models.list()
             model = next((m for m in models.data if m.id == self.model), None)
@@ -44,12 +45,12 @@ class VLLMBackend:
         await self.client.close()
 
     async def tokenize(self, prompt: str) -> list[int]:
-        """Encode an already rendered prompt."""
+        """Encode text rendered by the model protocol."""
         # vLLM mounts both tokenizer routes one level above the OpenAI base URL.
         result = await self.client.post(
             "../tokenize",
             body={"model": self.model, "prompt": prompt, "add_special_tokens": False},
-            cast_to=Dict[str, Any],
+            cast_to=dict[str, Any],
         )
         return result["tokens"]
 
@@ -59,7 +60,7 @@ class VLLMBackend:
         result = await self.client.post(
             "../detokenize",
             body={"model": self.model, "tokens": token_ids},
-            cast_to=Dict[str, Any],
+            cast_to=dict[str, Any],
         )
         return result["prompt"]
 

@@ -67,11 +67,15 @@ class Transcript(UIControl):
         if self.width != width:
             self.width = width
             self.rows = _rows(self.messages, width)
-        rows = self.rows + _rows(self.reply, width)
+        history = len(self.rows)
+        reply = _rows(self.reply, width)
         self.height = height
-        self.bottom = max(0, len(rows) - height)
+        self.bottom = max(0, history + len(reply) - height)
         top = self.bottom if self.top is None else min(self.top, self.bottom)
-        visible = rows[top : top + height]
+        end = top + height
+        visible = self.rows[top:end]
+        if end > history:
+            visible.extend(reply[max(0, top - history) : end - history])
         return UIContent(
             get_line=lambda i: [visible[i]], line_count=len(visible), show_cursor=False
         )

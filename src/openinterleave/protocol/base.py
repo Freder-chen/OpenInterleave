@@ -2,8 +2,49 @@
 
 from typing import Protocol
 
+from jinja2 import Environment, PackageLoader
+
 from ..backend import VLLMBackend
 from ..environment import Event
+
+templates = Environment(
+    loader=PackageLoader("openinterleave.protocol", "templates"),
+    trim_blocks=True,
+    lstrip_blocks=True,
+)
+templates.policies["json.dumps_kwargs"] = {"ensure_ascii": False, "sort_keys": False}
+
+
+def event_text(event: Event) -> str:
+    if event.role == "user":
+        return event.text
+    source = f"{event.call_id} {event.name}" if event.call_id else event.name
+    return f"{source} ({event.status})\n{event.text}"
+
+
+def preview_reply(parts: tuple[str, str | None], tool_tag: str, *end_tags: str):
+    """Hide tool arguments and control tags split across streamed chunks."""
+    tags = (tool_tag, "</think>", *end_tags)
+
+    def visible(part: str) -> str:
+        part = part.partition(tool_tag)[0]
+        start = part.rfind("<")
+        if start >= 0 and any(tag.startswith(part[start:]) for tag in tags):
+            part = part[:start]
+        return part.rstrip()
+
+    reasoning, answer = parts
+    return visible(reasoning), visible(answer) if answer is not None else None
+
+
+def parse_blocks(pattern, text, error, start=0):
+    """Read consecutive tool tags. Reject the whole batch if any tag is malformed."""
+    while start < len(text):
+        match = pattern.match(text, start)
+        if not match:
+            raise ValueError(error)
+        yield match.groups()
+        start = match.end()
 
 
 class ModelProtocol(Protocol):
@@ -28,7 +69,7 @@ class ModelProtocol(Protocol):
         ...
 
     def preview(self, text: str) -> tuple[str, str | None]:
-        """Return displayable reasoning and answer text while a reply is in progress."""
+        """Return the displayable part of an unfinished reply."""
         ...
 
     def has_tool_call(self, token_ids: list[int], start: int) -> bool:

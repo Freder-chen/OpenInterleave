@@ -68,7 +68,7 @@ class Shell(Tool):
     async def call(self, arguments):
         command = arguments["command"]
         if not command.strip() or "\0" in command or len(command) > MAX_OUTPUT:
-            raise ToolError("Supply a nonempty shell command of at most 12000 characters.")
+            raise ToolError(f"Supply a nonempty shell command of at most {MAX_OUTPUT} characters.")
         async with self.workspace.actions:
             process = await asyncio.create_subprocess_exec(
                 "/bin/sh",

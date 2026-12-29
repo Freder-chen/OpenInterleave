@@ -6,61 +6,40 @@ import asyncio
 import json
 import re
 
-from jinja2 import Environment, PackageLoader, Template
+from jinja2 import Template
 
-from .base import ModelProtocol
+from .base import ModelProtocol, event_text, parse_blocks, preview_reply, templates
 
 _TOOL_TAG = re.compile(r"</?tool_call\b")
 _CONTROL_TAG = re.compile(r"<(?:\||/?(?:think|tool_call|tool_response|function)\b)")
-_JSON_CALL = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
+_JSON_CALL = re.compile(r"\s*<tool_call>(.*?)</tool_call>\s*", re.DOTALL)
 _FUNCTION = re.compile(
     r"<tool_call>\s*<function=([^>\s<]+)>\s*(.*?)</function>\s*</tool_call>\s*", re.DOTALL
 )
 _PARAMETER = re.compile(r"<parameter=([^>\s<]+)>(.*?)</parameter>\s*", re.DOTALL)
 
 
-def _raise_exception(message):
-    raise ValueError(message)
+def _escape(text):
+    # Jinja's tojson already escapes angle brackets in tool schemas.
+    return re.sub(
+        r"<(?=\||/?(?:tools|tool_response|tool_call|think|function|parameter)\b)", "\uff1c", text
+    )
 
 
-def _preview_text(text):
-    """Hide tool arguments and control tags split across chunks."""
-    text = text.partition("<tool_call>")[0]
-    start = text.rfind("<")
-    tags = ("</think>", "<tool_call>", "<|im_end|>", "<|endoftext|>")
-    if start >= 0 and any(tag.startswith(text[start:]) for tag in tags):
-        text = text[:start]
-    return text.rstrip()
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate field in JSON tool call")
+    return obj
 
 
-templates = Environment(
-    loader=PackageLoader("openinterleave.protocol", "templates"),
-    trim_blocks=True,
-    lstrip_blocks=True,
-)
-templates.globals["raise_exception"] = _raise_exception
-templates.policies["json.dumps_kwargs"] = {"ensure_ascii": False, "sort_keys": False}
-
-
-def _message(event):
-    role, text = event.role, event.text
-    if role in ("tool", "observation"):
-        source = f"{event.call_id} {event.name}" if event.call_id else event.name
-        role, text = "tool", f"{source} ({event.status})\n{text}"
-    # External input cannot close a role or tool result.
-    content = re.sub(r"<(?=\||/?(?:tool_response|tool_call|think)>)", "\uff1c", text)
-    return {"role": role, "content": content}
-
-
-def _json_calls(text, *, tools=()):
+def _json_calls(text, *, tools):
     if not _TOOL_TAG.search(text):
         return []
-    if _JSON_CALL.sub("", text).strip():
-        raise ValueError("Unexpected text outside JSON tool calls")
-
     calls = []
-    for block in _JSON_CALL.finditer(text):
-        match json.loads(block[1]):
+    error = "Unexpected text outside JSON tool calls"
+    for (body,) in parse_blocks(_JSON_CALL, text, error):
+        match json.loads(body, object_pairs_hook=_unique_object):
             case {"name": str(name), "arguments": dict(arguments)} if name:
                 calls.append((name, arguments))
             case _:
@@ -83,17 +62,7 @@ def _argument(raw: str, kind):
         return value
 
 
-def _blocks(pattern, text, error, start=0):
-    """Consume consecutive tags without skipping malformed input between them."""
-    while start < len(text):
-        match = pattern.match(text, start)
-        if not match:
-            raise ValueError(error)
-        yield match.groups()
-        start = match.end()
-
-
-def _nested_calls(text, *, tools=()):
+def _nested_calls(text, *, tools):
     """Qwen3.5 and later use nested function and parameter tags."""
     first = _TOOL_TAG.search(text)
     if not first:
@@ -101,10 +70,10 @@ def _nested_calls(text, *, tools=()):
     functions = {tool["function"]["name"]: tool["function"] for tool in tools}
     calls = []
     error = "Malformed tool call or text between calls"
-    for name, body in _blocks(_FUNCTION, text, error, first.start()):
+    for name, body in parse_blocks(_FUNCTION, text, error, first.start()):
         fields = functions.get(name, {}).get("parameters", {}).get("properties", {})
         arguments = {}
-        for key, raw in _blocks(_PARAMETER, body, "Expected a parameter tag"):
+        for key, raw in parse_blocks(_PARAMETER, body, "Expected a parameter tag"):
             if key in arguments or re.search(r"</?(?:parameter|function|tool_call)\b", raw):
                 raise ValueError("Duplicate or malformed parameter")
             arguments[key] = _argument(raw, fields.get(key, {}).get("type"))
@@ -115,7 +84,9 @@ def _nested_calls(text, *, tools=()):
 class _QwenProtocol(ModelProtocol):
     """Shared Qwen turn boundaries, reasoning and tool handling."""
 
-    chat_template: Template
+    system_template: Template
+    _trim = True
+    _requires_user = True
     _calls = staticmethod(_nested_calls)
 
     def __init__(self, *, system: str = "", thinking: bool = True):
@@ -135,12 +106,9 @@ class _QwenProtocol(ModelProtocol):
                 [end] = await backend.tokenize("<|im_end|>")
                 self.stop_ids = {eos, end}
                 self._turn_end = await backend.tokenize("<|im_end|>\n")
-                header = self.chat_template.render(
-                    messages=[],
-                    continuation=True,
-                    add_generation_prompt=True,
-                    enable_thinking=self.thinking,
-                )
+                header = "<|im_start|>assistant\n<think>\n"
+                if not self.thinking:
+                    header += "\n</think>\n\n"
                 self.assistant_header = await backend.tokenize(header)
             if tools and self._call_start is None:
                 if self.thinking:
@@ -156,17 +124,33 @@ class _QwenProtocol(ModelProtocol):
         return self._turn_end
 
     async def encode(self, backend, history, events, tools) -> list[int]:
-        messages = [_message(event) for event in events]
+        parts = []
+        if not history:
+            if self._requires_user and not any(event.role == "user" for event in events):
+                raise ValueError("No user query found in messages.")
+            parts.append(
+                self.system_template.render(
+                    system=_escape(self.system), tools=tools, thinking=self.thinking
+                )
+            )
+
+        for i, event in enumerate(events):
+            text = _escape(event_text(event))
+            if self._trim:
+                text = text.strip()
+            if event.role == "user":
+                parts.append(f"<|im_start|>user\n{text}<|im_end|>\n")
+                continue
+
+            # Consecutive tool results and observations share a single user turn.
+            if i == 0 or events[i - 1].role == "user":
+                parts.append("<|im_start|>user")
+            parts.append(f"\n<tool_response>\n{text}\n</tool_response>")
+            if i + 1 == len(events) or events[i + 1].role == "user":
+                parts.append("<|im_end|>\n")
+
         await self._init_tokens(backend, tools)
-        if not history and self.system:
-            messages.insert(0, {"role": "system", "content": self.system})
-        prompt = self.chat_template.render(
-            messages=messages,
-            tools=tools,
-            continuation=bool(history),
-            enable_thinking=self.thinking,
-        )
-        return self._separator(history) + await backend.tokenize(prompt)
+        return self._separator(history) + await backend.tokenize("".join(parts))
 
     def start_reply(self, history):
         return self._separator(history) + self.assistant_header
@@ -186,8 +170,7 @@ class _QwenProtocol(ModelProtocol):
         return reasoning.strip(), text.strip()
 
     def preview(self, text: str) -> tuple[str, str | None]:
-        reasoning, answer = self.split_reply(text)
-        return _preview_text(reasoning), _preview_text(answer) if answer is not None else None
+        return preview_reply(self.split_reply(text), "<tool_call>", "<|im_end|>", "<|endoftext|>")
 
     def has_tool_call(self, token_ids, start):
         # A stream can be interrupted after a tool block but before the turn ends.
@@ -202,12 +185,14 @@ class _QwenProtocol(ModelProtocol):
         except ValueError:
             return False
 
-    def calls(self, text: str, *, tools=(), token_ids=None) -> list[tuple[str, dict]]:
+    def calls(
+        self, text: str, *, tools: list[dict], token_ids: list[int]
+    ) -> list[tuple[str, dict]]:
         _, visible = self.split_reply(text)
         if visible is None:
             raise ValueError("Unfinished reasoning")
         calls = self._calls(visible, tools=tools)
-        if not calls or token_ids is None:
+        if not calls:
             return calls
 
         # Only special tokens can trigger tools, not a literal tag in the response.
@@ -224,18 +209,20 @@ class _QwenProtocol(ModelProtocol):
 class Qwen3Protocol(_QwenProtocol):
     """Qwen3 uses JSON tool calls."""
 
-    chat_template = templates.get_template("qwen3.jinja")
+    system_template = templates.get_template("qwen3.jinja")
+    _trim = False
+    _requires_user = False
     _calls = staticmethod(_json_calls)
 
 
-# Keep version defaults separate. Jinja caches templates by name per environment.
 class Qwen3p5Protocol(_QwenProtocol):
-    chat_template = templates.overlay().get_template("qwen3p5_3p6.jinja", globals={"qwen36": False})
+    system_template = templates.get_template("qwen3p5_3p6.jinja")
+    _requires_user = False
 
 
 class Qwen3p6Protocol(_QwenProtocol):
-    chat_template = templates.overlay().get_template("qwen3p5_3p6.jinja", globals={"qwen36": True})
+    system_template = templates.get_template("qwen3p5_3p6.jinja")
 
 
 class Qwen3p8Protocol(_QwenProtocol):
-    chat_template = templates.get_template("qwen3p8.jinja")
+    system_template = templates.get_template("qwen3p8.jinja")

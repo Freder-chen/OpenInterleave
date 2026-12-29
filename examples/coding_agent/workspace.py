@@ -10,8 +10,17 @@ from openinterleave import ToolError
 
 MAX_FILE = 512 * 1024
 MAX_OUTPUT = 12_000
-PATCH_LINES = (b" ", b"+", b"-", b"@@ ", b"\\ ", b"diff --git ", b"index ")
-FILE_MODES = (b"new file mode 100", b"deleted file mode 100")
+PATCH_LINES = (
+    b" ",
+    b"+",
+    b"-",
+    b"@@ ",
+    b"\\ ",
+    b"diff --git ",
+    b"index ",
+    b"new file mode 100",
+    b"deleted file mode 100",
+)
 EXCLUDED = {".git", ".venv", ".local", "node_modules", "__pycache__", "traces", ".ssh"}
 
 
@@ -112,10 +121,8 @@ class Workspace:
     def _patch_files(self, patch: bytes):
         """Ask Git which files would change. Only ordinary text patches are supported."""
         if not patch or len(patch) > MAX_OUTPUT or b"\0" in patch:
-            raise ToolError("Supply a nonempty text patch of at most 12000 bytes.")
-        if any(
-            line and not line.startswith(PATCH_LINES + FILE_MODES) for line in patch.split(b"\n")
-        ):
+            raise ToolError(f"Supply a nonempty text patch of at most {MAX_OUTPUT} bytes.")
+        if any(line and not line.startswith(PATCH_LINES) for line in patch.split(b"\n")):
             raise ToolError("Use unified text diffs without renames, mode changes or binaries.")
         stats = self.git("apply", "--numstat", "-z", data=patch)
         # Git reports repository-relative paths even when the CLI runs in a subdirectory.

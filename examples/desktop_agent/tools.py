@@ -85,76 +85,52 @@ class GetActiveWindow(Tool):
 
 
 @dataclass
-class OpenApp(Tool):
+class DesktopAction(Tool):
     env: DesktopEnvironment
+
+    async def call(self, arguments):
+        return await self.env.act(self, arguments)
+
+
+class OpenApp(DesktopAction):
     name = "open_app"
     description = "Open an app by display name, file name or bundle ID."
     parameters = Tool.params({"name": STRING})
 
-    async def call(self, arguments):
-        return await self.env.act(self, arguments)
 
-
-@dataclass
-class FocusWindow(Tool):
-    env: DesktopEnvironment
+class FocusWindow(DesktopAction):
     name = "focus_window"
     description = "Switch to a window from list_windows."
     parameters = Tool.params({"window_id": INTEGER})
 
-    async def call(self, arguments):
-        return await self.env.act(self, arguments)
 
-
-@dataclass
-class MouseMove(Tool):
-    env: DesktopEnvironment
+class MouseMove(DesktopAction):
     name = "mouse_move"
     description = "Move the pointer to global coordinates."
     parameters = Tool.params(POINT)
 
-    async def call(self, arguments):
-        return await self.env.act(self, arguments)
 
-
-@dataclass
-class MouseClick(Tool):
-    env: DesktopEnvironment
+class MouseClick(DesktopAction):
     name = "mouse_click"
     description = "Use the exact coordinates from locate_element. Defaults to one left click."
     parameters = Tool.params(
         POINT, button={**STRING, "enum": ["left", "right"]}, count={**INTEGER, "enum": [1, 2]}
     )
 
-    async def call(self, arguments):
-        return await self.env.act(self, arguments)
 
-
-@dataclass
-class MouseDrag(Tool):
-    env: DesktopEnvironment
+class MouseDrag(DesktopAction):
     name = "mouse_drag"
     description = "Locate both endpoints, then drag from the first to the second."
     parameters = Tool.params({"x1": INTEGER, "y1": INTEGER, "x2": INTEGER, "y2": INTEGER})
 
-    async def call(self, arguments):
-        return await self.env.act(self, arguments)
 
-
-@dataclass
-class MouseScroll(Tool):
-    env: DesktopEnvironment
+class MouseScroll(DesktopAction):
     name = "mouse_scroll"
     description = "Scroll in pixels at the pointer. Negative dy moves down, negative dx right."
     parameters = Tool.params({"dx": INTEGER, "dy": INTEGER})
 
-    async def call(self, arguments):
-        return await self.env.act(self, arguments)
 
-
-@dataclass
-class TypeText(Tool):
-    env: DesktopEnvironment
+class TypeText(DesktopAction):
     name = "type_text"
     description = "Type one line in the focused field without pressing Enter."
     parameters = Tool.params({"text": STRING})
@@ -163,13 +139,8 @@ class TypeText(Tool):
         super().validate_arguments(arguments)
         native.validate_text(arguments["text"])
 
-    async def call(self, arguments):
-        return await self.env.act(self, arguments)
 
-
-@dataclass
-class PressKey(Tool):
-    env: DesktopEnvironment
+class PressKey(DesktopAction):
     name = "press_key"
     description = "Press one key, such as enter, tab, escape or left."
     parameters = Tool.params({"key": STRING})
@@ -178,13 +149,8 @@ class PressKey(Tool):
         super().validate_arguments(arguments)
         native.parse_hotkey([arguments["key"]])
 
-    async def call(self, arguments):
-        return await self.env.act(self, arguments)
 
-
-@dataclass
-class Hotkey(Tool):
-    env: DesktopEnvironment
+class Hotkey(DesktopAction):
     name = "hotkey"
     description = 'Press a shortcut like ["cmd", "l"]. Use cmd, ctrl, alt or shift as modifiers.'
     parameters = Tool.params({"keys": {"type": "array", "items": STRING}})
@@ -192,6 +158,3 @@ class Hotkey(Tool):
     def validate_arguments(self, arguments):
         super().validate_arguments(arguments)
         native.parse_hotkey(arguments["keys"])
-
-    async def call(self, arguments):
-        return await self.env.act(self, arguments)

@@ -4,7 +4,7 @@ OpenInterleave is a Python runtime for agents that accept new input while genera
 
 ## Design
 
-Runtime streams token IDs and text from vLLM. User messages and tool results interrupt generation. Runtime appends each event to the accepted tokens and resumes.
+Runtime streams token IDs and text from vLLM. User messages and tool results interrupt generation. The model protocol renders each new event locally. Runtime appends its tokens to the accepted history and resumes.
 
 Tools run concurrently. Environment delivers results as they arrive and reports which calls are still running. Later replies reuse identical in-flight calls.
 
@@ -60,4 +60,4 @@ asyncio.run(main())
 | [Coding agent](examples/coding_agent/README.md) | `python -m examples.coding_agent` |
 | [Desktop agent](examples/desktop_agent/README.md) (macOS 14+) | `python -m examples.desktop_agent` |
 
-[Apache 2.0](LICENSE) · Qwen protocols and templates adapted from [OpenRLHF-Agent](https://github.com/Freder-chen/OpenRLHF-Agent/tree/9cf4e7090706911b4860667edebd43327605fbd6/src/openrlhf_agent/model/protocols).
+[Apache 2.0](LICENSE) · Qwen protocols and templates adapted from [OpenRLHF-Agent](https://github.com/Freder-chen/OpenRLHF-Agent/tree/9cf4e7090706911b4860667edebd43327605fbd6/src/openrlhf_agent/model/protocols). DeepSeek V4.1 prompt formatting adapted from [vLLM](https://github.com/vllm-project/vllm/blob/main/vllm/tokenizers/deepseek_v41_encoding.py).

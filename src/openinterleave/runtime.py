@@ -22,6 +22,7 @@ class Trajectory:
     reply_text: str | None = field(default=None, repr=False)
     context_prefix: list[int] = field(default_factory=list, repr=False)
     call_count: int = 0
+    unreported_call_ids: tuple[str, ...] = field(default=(), repr=False)
 
     @property
     def context(self) -> list[int]:
@@ -51,6 +52,7 @@ class Runtime:
         """Yield accepted events and reply tokens. Only streamed replies advance the clock."""
         trajectory.finish_reason = trajectory.reply_text = None
         env.resume_call_ids(trajectory.call_count)
+        previous_calls = trajectory.unreported_call_ids
         compactor = Compactor(self.backend, self.protocol, env, trajectory)
         idle = True
         chunk = None
@@ -69,6 +71,14 @@ class Runtime:
 
                 if events:
                     trajectory.reply_text = None
+                    if previous_calls:
+                        # A new environment cannot deliver results from the previous one.
+                        message = (
+                            f"Stopped tracking {', '.join(previous_calls)} in the previous session. "
+                            "Do not wait for these calls. Verify their effects before retrying."
+                        )
+                        events.insert(0, Event("observation", message, name="session"))
+                        previous_calls = ()
                     if not idle:
                         i = next((i for i, e in enumerate(events) if e.role == "user"), 0)
                         events[i] = replace(events[i], interrupted=True)
@@ -112,7 +122,9 @@ class Runtime:
                         compactor.add_tokens(chunk)
                         if trajectory.reply_text is not None:
                             trajectory.reply_text += text
-                        needs_space = threshold and len(prompt) > threshold
+                        needs_space = (
+                            threshold and len(prompt) > threshold and reason in (None, "length")
+                        )
                         if events or reason or needs_space:
                             break
                         yield chunk
@@ -127,19 +139,17 @@ class Runtime:
                         # A stream boundary can split a multibyte character.
                         trajectory.reply_text = None
                     idle = await self._finish_reply(env, trajectory, events)
-                elif needs_space and reason in (None, "length"):
-                    yield chunk
-                    # The stream is closed. Drain queued input only after the summary.
-                    if env.finish_reason is None:
-                        await compactor.compact(extra_body=extra_body)
-                    continue
-                else:
+                    if env.finish_reason is not None:
+                        return
+                elif not needs_space:
                     trajectory.reply_text = None
-                if env.finish_reason is not None:
-                    return
                 yield chunk
 
-                if reason != "stop" and not events:
+                if needs_space:
+                    # Drain queued input only after the summary.
+                    if env.finish_reason is None:
+                        await compactor.compact(extra_body=extra_body)
+                elif reason != "stop" and not events:
                     # Pick up input sent during close or yield.
                     events = await env.receive(boundary=False)
                     if not events:
@@ -176,6 +186,7 @@ class Runtime:
             env.submit(calls)
             if calls:
                 trajectory.call_count = env.call_count
+                trajectory.unreported_call_ids = tuple(env.unreported_calls)
                 # A tool request can end a one-shot session without a final answer.
                 trajectory.reply_text = None
         except ValueError as error:

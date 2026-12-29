@@ -67,21 +67,26 @@ class Compactor:
                     # Re-encode against the new turn boundary.
                     continue
             self.add_tokens(ids)
-            for event in events:
-                if event.call_id and event.status != "running":
-                    self.env.unreported_calls.pop(event.call_id, None)
+            if limit:
+                for event in events:
+                    if event.call_id and event.status != "running":
+                        self.env.unreported_calls.pop(event.call_id, None)
+            # Update the recovery snapshot only after the input is in the trajectory.
+            self.trajectory.unreported_call_ids = tuple(self.env.unreported_calls)
             return
 
     def start_reply(self, *, resume: bool) -> list[int] | None:
         """An input or a fresh handoff needs a new assistant header."""
-        if not resume or self.trajectory.context_start == len(self.trajectory.token_ids):
-            header = self.protocol.start_reply(self.prompt)
-            if len(self.prompt) + len(header) >= self.window:
-                return None
+        trajectory = self.trajectory
+        new_reply = not resume or trajectory.context_start == len(trajectory.token_ids)
+        header = self.protocol.start_reply(self.prompt) if new_reply else []
+        if len(self.prompt) + len(header) >= self.window:
+            return None
+        if new_reply:
             self.add_tokens(header)
-            self.trajectory.reply_start = len(self.trajectory.token_ids)
-            self.trajectory.reply_text = ""
-        return self.prompt if len(self.prompt) < self.window else None
+            trajectory.reply_start = len(trajectory.token_ids)
+            trajectory.reply_text = ""
+        return self.prompt
 
     async def compact(self, *, extra_body) -> None:
         """Carry call arguments across the handoff until their results enter the context."""

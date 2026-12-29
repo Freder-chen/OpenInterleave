@@ -1,6 +1,6 @@
 # Coding agent
 
-Use an interactive terminal, a Git worktree and a trusted [vLLM server](../../README.md#quick-start). The model receives file contents and command output.
+Use an interactive terminal, a Git worktree and a trusted [vLLM 0.32.0+ server](../../README.md#quick-start). The model receives file contents and command output.
 
 **The agent edits files and runs shell commands without confirmation.** Commands run with your permissions and can access files outside the worktree.
 

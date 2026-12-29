@@ -18,6 +18,20 @@ _JSON_TYPES = {
 }
 
 
+def _validate_value(key, value, spec):
+    kind = spec.get("type")
+    types = _JSON_TYPES.get(kind) if isinstance(kind, str) else None
+    if types and type(value) not in types:
+        raise ValueError(f"Expected {kind} for {key}")
+    if "enum" in spec and value not in spec["enum"]:
+        raise ValueError(f"Expected one of {spec['enum']} for {key}")
+    if "exclusiveMinimum" in spec and not spec["exclusiveMinimum"] < value <= float_info.max:
+        raise ValueError(f"Expected {key} greater than {spec['exclusiveMinimum']}")
+    if isinstance(value, list) and isinstance(spec.get("items"), dict):
+        for i, item in enumerate(value):
+            _validate_value(f"{key}[{i}]", item, spec["items"])
+
+
 class ToolError(ValueError):
     """A tool rejection whose message is safe to show to the model and the user."""
 
@@ -69,7 +83,7 @@ class Tool:
             "additionalProperties": False,
         }
 
-    async def call(self, arguments: dict, context=None) -> str:
+    async def call(self, arguments: dict) -> str:
         if self.handler is None:
             raise NotImplementedError("Tools without a handler must implement call()")
         result = await self.handler(**arguments)
@@ -89,18 +103,7 @@ class Tool:
         if self.handler is not None and "required" not in params:
             inspect.signature(self.handler).bind(**arguments)
         for key, value in arguments.items():
-            spec = fields[key]
-            kind = spec.get("type")
-            types = _JSON_TYPES.get(kind) if isinstance(kind, str) else None
-            if types and type(value) not in types:
-                raise ValueError(f"Expected {kind} for {key}")
-            if "enum" in spec and value not in spec["enum"]:
-                raise ValueError(f"Expected one of {spec['enum']} for {key}")
-            if (
-                "exclusiveMinimum" in spec
-                and not spec["exclusiveMinimum"] < value <= float_info.max
-            ):
-                raise ValueError(f"Expected {key} greater than {spec['exclusiveMinimum']}")
+            _validate_value(key, value, fields[key])
 
 
 class Wait(Tool):

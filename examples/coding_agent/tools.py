@@ -23,9 +23,9 @@ class ReadFile(Tool):
     parameters = Tool.params({"path": STRING}, start={"type": "integer"})
     read_only = True
 
-    async def call(self, arguments, context=None):
-        page = await asyncio.to_thread(self.workspace.read, **arguments)
-        self.workspace.track(arguments["path"])
+    async def call(self, arguments):
+        page, version = await asyncio.to_thread(self.workspace.read, **arguments)
+        self.workspace.track(page["path"], version)
         return json.dumps(page, ensure_ascii=False)
 
 
@@ -37,7 +37,7 @@ class Search(Tool):
     parameters = Tool.params({}, query=STRING, path=STRING)
     read_only = True
 
-    async def call(self, arguments, context=None):
+    async def call(self, arguments):
         return await asyncio.to_thread(self.workspace.search, **arguments)
 
 
@@ -51,7 +51,7 @@ class ApplyPatch(Tool):
     )
     parameters = Tool.params({"patch": STRING})
 
-    async def call(self, arguments, context=None):
+    async def call(self, arguments):
         patch = (arguments["patch"].removesuffix("\n") + "\n").encode()
         async with self.workspace.actions:
             paths = await self.workspace.apply(patch)
@@ -65,7 +65,7 @@ class Shell(Tool):
     description = "Run a shell command in the worktree. Return its exit code and output."
     parameters = Tool.params({"command": STRING})
 
-    async def call(self, arguments, context=None):
+    async def call(self, arguments):
         command = arguments["command"]
         if not command.strip() or "\0" in command or len(command) > MAX_OUTPUT:
             raise ToolError("Supply a nonempty shell command of at most 12000 characters.")

@@ -1,6 +1,6 @@
 # Desktop agent
 
-Requires macOS 14+ and a trusted [vLLM server](../../README.md#quick-start) with vision support.
+Requires macOS 14+ and a trusted [vLLM 0.32.0+ server](../../README.md#quick-start) with vision support.
 
 **The agent can control your mouse and keyboard without confirmation and send screenshots of all displays to the server.**
 

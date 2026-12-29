@@ -20,8 +20,8 @@ _tool_job: ContextVar[ref | None] = ContextVar("tool_job", default=None)
 @dataclass
 class _Call:
     event: Event
-    read_only: bool
-    phase: Literal["pending", "announced", "acting"] = "pending"
+    phase: Literal["read", "queued", "acting"]
+    announced: bool = False
 
 
 class ToolJobs:
@@ -40,16 +40,20 @@ class ToolJobs:
         """A handler finished but its result callback has not run yet."""
         return any(task.done() for task in self.tasks)
 
-    def pending(self, *, reads_only=False, announce=False):
-        """List live calls. Announce each read once, without its arguments."""
-        for task, call in self.tasks.items():
-            if task.done() or ((reads_only or announce) and not call.read_only):
-                continue
-            if not announce:
-                yield call.event
-            elif call.phase == "pending":
-                call.phase = "announced"
-                yield replace(call.event, text="")
+    def pending(self):
+        return [call.event for task, call in self.tasks.items() if not task.done()]
+
+    def announce(self, events: list[Event]):
+        """A read can resume generation. Actions only join an existing update."""
+        calls = [
+            call
+            for task, call in self.tasks.items()
+            if not task.done() and not call.announced and call.phase != "queued"
+        ]
+        if events or any(call.phase == "read" for call in calls):
+            for call in calls:
+                call.announced = True
+                events.append(replace(call.event, text=""))
 
     @property
     def current(self):
@@ -57,7 +61,7 @@ class ToolJobs:
         return owner() if owner else None
 
     def start(self, event, tool, arguments):
-        call = _Call(event, tool.read_only)
+        call = _Call(event, "read" if tool.read_only else "queued")
         job = asyncio.create_task(self._run_tool(call, tool, arguments))
         self.tasks[job] = call
         job.add_done_callback(self._finish_tool)
@@ -65,7 +69,7 @@ class ToolJobs:
     def cancel(self, *, closing=False):
         """Updates cancel actions. Only closing the session cancels reads."""
         for job, call in self.tasks.items():
-            if job in self.cleanup or (call.read_only and not closing):
+            if job in self.cleanup or (call.phase == "read" and not closing):
                 continue
             if closing and job is self.current:
                 continue
@@ -79,13 +83,13 @@ class ToolJobs:
 
     async def _run_tool(self, call: _Call, tool, arguments: dict):
         _tool_job.set(ref(asyncio.current_task()))
-        if not tool.read_only:
+        if call.phase == "queued":
             # Only an interrupted action's cleanup can delay a new action.
             if self.cleanup:
                 await asyncio.wait(self.cleanup)
             call.phase = "acting"
         try:
-            result = await tool.call(arguments, context=self)
+            result = await tool.call(arguments)
             if not isinstance(result, str):
                 raise ToolError("Tool.call must return text")
             return "ok", result

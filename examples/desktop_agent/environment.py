@@ -1,4 +1,4 @@
-"""Screen state and input guards shared by one desktop session."""
+"""Desktop tools, screen observations and input guards for one conversation."""
 
 import asyncio
 import base64
@@ -7,9 +7,9 @@ import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
-from openinterleave import Tool, ToolError
+from openinterleave import Environment, Tool, ToolError, Wait
 
-from . import native
+from . import native, tools
 
 
 @dataclass(frozen=True)
@@ -20,7 +20,7 @@ class Screen:
     window: dict
     displays: list[dict]
     focus: dict
-    targets: dict[tuple[int, int], tuple[str, dict]]
+    targets: dict[tuple[int, int], tuple[str, dict, bytes]]
 
     def display_at(self, x, y):
         for d in self.displays:
@@ -29,15 +29,97 @@ class Screen:
         raise ValueError("The coordinates are off screen. Locate the target again.")
 
 
-class Desktop:
-    def __init__(self, backend, env):
+class DesktopEnvironment(Environment):
+    """Handle panel input, screen observations and desktop permissions."""
+
+    def __init__(self, session, cancelled, backend):
+        self.session = session
+        self.cancelled = cancelled
         self.backend = backend
-        self.env = env
+        # AppKit blocks stale actions immediately, before the worker handles the command.
+        self.accepted = 0
+        self.monitor = None
         self.screen: Screen | None = None
         self.observed_windows = {}
         self.has_acted = False
         self.revision = 0
         self._actions = asyncio.Lock()
+        super().__init__(
+            tools=[
+                tools.GetMousePosition(self),
+                tools.DescribeScreen(self),
+                tools.LocateElement(self),
+                tools.ListWindows(self),
+                tools.GetActiveWindow(self),
+                tools.OpenApp(self),
+                tools.FocusWindow(self),
+                tools.MouseMove(self),
+                tools.MouseClick(self),
+                tools.MouseDrag(self),
+                tools.MouseScroll(self),
+                tools.TypeText(self),
+                tools.PressKey(self),
+                tools.Hotkey(self),
+                Wait(),
+            ],
+            interactive=True,
+            compact_after_tokens=int(0.7 * backend.max_model_len),
+        )
+
+    def accept(self, command, text):
+        self.stop_monitor()
+        if command == "pause":
+            self.pause()
+            return
+        self.forget_targets()
+        if command == "send":
+            self.user(text)
+        else:
+            # A resume invalidates old targets without interrupting a pending wait.
+            self.observe("screen", f"Resumed at revision {self.revision}. Targets expired.")
+            self.acknowledge()
+        self.resume()
+
+    def acknowledge(self):
+        if self.accepted < self.session.sent:
+            self.accepted += 1
+        if self.active and self.monitor is None and os.getenv("OPENINTERLEAVE_WATCH_SCREEN") == "1":
+            self.session.update(self, "tool", "Watching screen changes locally")
+            self.monitor = self.watch("screen", self.screen_changes())
+
+    def stop_monitor(self):
+        if self.monitor is not None:
+            self.monitor.cancel()
+            self.monitor = None
+
+    def can_dispatch(self, events):
+        return self.active and super().can_dispatch(events)
+
+    def on_idle(self):
+        self.stop_monitor()
+        self.session.update(self, "ready")
+
+    def check(self):
+        if self.cancelled.is_set():
+            raise asyncio.CancelledError
+
+    @property
+    def active(self):
+        return (
+            not self.cancelled.is_set()
+            and not self.session.paused
+            and self.accepted == self.session.sent
+        )
+
+    def check_action(self):
+        if not self.active:
+            raise asyncio.CancelledError
+
+    def check_control(self):
+        self.check_action()
+        missing = native.missing_permissions()
+        if missing:
+            raise RuntimeError(f"Click Permissions and enable {missing} to control the desktop.")
 
     def forget_targets(self):
         """A new instruction needs fresh targets, even in the same window."""
@@ -54,12 +136,12 @@ class Desktop:
         last_window = previous = None
         dirty = False
         while True:
-            self.env.check_action()
+            self.check_action()
             if not self._actions.locked():
                 start = self.revision
                 window = native.get_active_window().get("window_id")
                 frame = await native.capture(preview=True)
-                self.env.check_action()
+                self.check_action()
                 if start == self.revision and not self._actions.locked():
                     if revision != start:
                         dirty = False
@@ -74,43 +156,54 @@ class Desktop:
                     last_window, previous = window, frame
             await asyncio.sleep(0.75)
 
-    async def observe(self, question, *, locate=False, after_action=False):
+    async def inspect_screen(self, question, *, locate=False, after_action=False):
         status = "Sending all screens to the model" + (f" to find {question}" if locate else "")
         # Navigation can finish during the vision request. Only repeat the observation.
         for _ in range(2 if after_action else 1):
-            self.env.update("status", status)
+            self.session.update(self, "status", status)
             revision, previous = self.revision, self.screen
             window = native.get_active_window()
-            result = await _ask_screen(self.backend, question, locate=locate)
-            self.env.check()
+            frame = await native.capture()
+            result = await _ask_screen(self.backend, question, frame, locate=locate)
+            self.check()
             if not (locate or after_action) and (
                 revision != self.revision or previous is not self.screen
             ):
                 # Keep the answer, but never authorize input using an old screenshot.
                 return {**result, "snapshot": "Earlier screen. Verify targets again."}
-            point = None
+            # Keep both drag endpoints only while they refer to the same desktop.
+            displays = frame[0]
+            targets = {}
+            if previous and previous.window == window and previous.displays == displays:
+                targets = previous.targets.copy()
             if locate and result.get("found"):
                 point = (result["x"], result["y"])
-                await self.env.avoid((*point, 1, 1))
+                await self.session.avoid(self, (*point, 1, 1))
+                # The window can stay put while the control under the pointer changes.
+                display = result["display_id"]
+                pixels = native.target_pixels(frame, display, *point)
+                target = native.element_at(*point)
+                latest = await native.capture()
+                if (
+                    latest[0] != displays
+                    or pixels != native.target_pixels(latest, display, *point)
+                    or target != native.element_at(*point)
+                ):
+                    self._clear_screen()
+                    raise RuntimeError("The target changed during analysis. Locate it again.")
+                targets[point] = (result["description"], target, pixels)
             # A slow vision request must not overwrite a more recent desktop state.
             if revision == self.revision and window == native.get_active_window():
-                break
+                self.screen = Screen(revision, window, displays, native.element_at(), targets)
+                return result
             status = "Desktop changed. Checking the result again..."
-        else:
-            raise RuntimeError("The desktop changed. Locate the target again.")
-        # Retain both drag endpoints only while they refer to the same screen.
-        displays = result["displays"]
-        targets = {}
-        if previous and previous.window == window and previous.displays == displays:
-            targets = previous.targets.copy()
-        if point:
-            targets[point] = (result["description"], native.element_at(*point))
-        self.screen = Screen(revision, window, displays, native.element_at(), targets)
-        return result
+        raise RuntimeError("The desktop changed. Locate the target again.")
 
     @asynccontextmanager
     async def operation(self, tool: Tool, arguments):
-        self.env.update("tool", f"{tool.name}({json.dumps(arguments, ensure_ascii=False)})")
+        self.session.update(
+            self, "tool", f"{tool.name}({json.dumps(arguments, ensure_ascii=False)})"
+        )
         try:
             if tool.read_only:
                 yield
@@ -129,7 +222,7 @@ class Desktop:
     async def act(self, tool: Tool, args):
         async with self.operation(tool, args):
             action = tool.name
-            self.env.check_control()
+            self.check_control()
             # Never silently retarget an old action to whatever window now has focus.
             if not self.screen and (self.has_acted or action not in ("open_app", "focus_window")):
                 raise RuntimeError(
@@ -150,12 +243,12 @@ class Desktop:
             else:
                 expected = await self._verify_input(action, args)
 
-            self.env.check_control()
-            self.env.update("status", "Running " + action)
+            self.check_control()
+            self.session.update(self, "status", "Running " + action)
             self.has_acted = True
             self._clear_screen()
             try:
-                await native.perform(action, args, self.env.check_action)
+                await native.perform(action, args, self.check_action)
             except asyncio.CancelledError:
                 self.forget_targets()
                 raise
@@ -165,7 +258,9 @@ class Desktop:
                     if isinstance(error, (RuntimeError, ValueError))
                     else type(error).__name__
                 )
-                self.env.stop(f"Stopped ({reason}). Check the result before continuing.")
+                self.session.stop(
+                    self.cancelled, f"Stopped ({reason}). Check the result before continuing."
+                )
                 raise asyncio.CancelledError
 
             # A concurrent read may have seen the action half-completed.
@@ -177,7 +272,7 @@ class Desktop:
         """Only the observation may be retried once the action has been sent."""
         await asyncio.sleep(0.35)
         try:
-            result = await self.observe(
+            result = await self.inspect_screen(
                 f"After {action}, what changed for {expected or 'the active app'}? "
                 "Check the target display. Negative origins mean screens on the left or above. "
                 "Briefly describe the target and result. If unsure, say 'unverified'. "
@@ -185,7 +280,7 @@ class Desktop:
                 after_action=True,
             )
         except Exception as error:  # noqa: BLE001 - the input has already been delivered
-            self.env.check()
+            self.check()
             message = (
                 f"Action sent. Result unverified ({type(error).__name__}). "
                 "Check the screen before continuing. Do not repeat the action."
@@ -212,12 +307,15 @@ class Desktop:
         displays = [screen.display_at(*point) for point in points]
         if points:
             xs, ys = zip(*points)
-            await self.env.avoid((min(xs), min(ys), max(xs) - min(xs) + 1, max(ys) - min(ys) + 1))
+            await self.session.avoid(
+                self, (min(xs), min(ys), max(xs) - min(xs) + 1, max(ys) - min(ys) + 1)
+            )
             if action == "mouse_scroll":
                 now = native.get_mouse_position()
                 if (now["x"], now["y"]) != points[0]:
                     raise RuntimeError("The pointer moved. Check its position before scrolling.")
 
+        frame = await native.capture() if action in ("mouse_click", "mouse_drag") else None
         active = native.get_active_window()
         if (
             screen.revision != self.revision
@@ -234,14 +332,15 @@ class Desktop:
             _check_target(target)
             return args.get("key", "")
 
-        for point in points:
+        for point, display in zip(points, displays, strict=True):
             target = native.element_at(*point)
             _check_target(target)
-            if action in ("mouse_click", "mouse_drag"):
+            if frame is not None:
                 if not target.get("pid") or not target.get("role"):
                     raise RuntimeError("Cannot verify the control. Locate it again.")
                 saved = screen.targets.get(point)
-                if not saved or saved[1] != target:
+                if not saved or saved[1:] != (target, native.target_pixels(frame, display, *point)):
+                    self._clear_screen()
                     raise RuntimeError(
                         "Call locate_element again and use the exact coordinates it returns."
                     )
@@ -284,8 +383,8 @@ def _location(text, layout):
     }
 
 
-async def _ask_screen(backend, question: str, *, locate=False) -> dict:
-    layout, images = await native.capture()
+async def _ask_screen(backend, question: str, frame, *, locate=False) -> dict:
+    layout, images = frame
     system = (
         "Each image shows one screen. Negative origins are valid. "
         "Answer in the language of the question. Keep visible labels in their original language. "

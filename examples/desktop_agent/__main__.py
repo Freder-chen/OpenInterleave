@@ -1,7 +1,6 @@
 """Run the macOS panel on the main thread and an interactive agent on a worker."""
 
 import asyncio
-import os
 import platform
 import sys
 from concurrent.futures import Future
@@ -16,12 +15,11 @@ import ApplicationServices as AX
 import objc
 from PyObjCTools.AppHelper import callAfter
 
-from openinterleave import Environment, Event, Runtime, Trajectory, Wait
-from openinterleave.backend import OpenAICompletionsBackend
+from openinterleave import CompactionError, ContextTooLongError, Event, Runtime, Trajectory
+from openinterleave.backend import VLLMBackend
 from openinterleave.protocol import Qwen3p8Protocol
 
-from . import native, tools
-from .actions import Desktop
+from .environment import DesktopEnvironment
 from .panel import Panel
 
 SYSTEM = """
@@ -51,8 +49,7 @@ Reply in the language of the user's latest request unless they ask for another l
 
 def main():
     AX.AXUIElementSetMessagingTimeout(AX.AXUIElementCreateSystemWide(), 0.4)
-    backend = OpenAICompletionsBackend(model="Qwen3.8-27B", base_url="http://localhost:8000/v1")
-    session = Session(Runtime(backend, Qwen3p8Protocol(system=SYSTEM)))
+    session = Session()
     panel = Panel(session.command)
     session.start(panel)
     try:
@@ -65,10 +62,13 @@ def main():
 class Session:
     """Accept panel commands immediately and process them in order on the worker."""
 
-    def __init__(self, runtime: Runtime):
-        self.runtime = runtime
-        self.current = None
+    def __init__(self):
+        # A fresh cancellation flag identifies each conversation, even during model lookup.
+        self.current: Flag | None = None
+        self.sent = 0
         self.paused = False
+        self.env = None
+        self.displayed = {}
         self.loop = asyncio.new_event_loop()
         self.commands = asyncio.Queue()
         self.thread = Thread(target=self._worker, name="desktop-agent", daemon=True)
@@ -85,8 +85,9 @@ class Session:
             return
         if command in ("send", "resume"):
             if self.current is None:
-                self.current = DesktopEnvironment(self, self.runtime.backend)
-            self.current.sent += 1
+                self.current = Flag()
+                self.sent = 0
+            self.sent += 1
             self.paused = False
             if command == "send":
                 self.panel.update("user", text)
@@ -98,7 +99,7 @@ class Session:
             self.panel.update("paused", "Paused. Send an update or resume.")
         elif command in ("stop", "quit"):
             if self.current:
-                self.current.cancelled.set()
+                self.current.set()
             self.current = None
             self.paused = False
             if command == "stop":
@@ -106,6 +107,67 @@ class Session:
         else:
             return
         self.loop.call_soon_threadsafe(self.commands.put_nowait, (command, self.current, text))
+
+    def stop(self, cancelled, reason):
+        cancelled.set()
+
+        def halt():
+            if self.current is cancelled:
+                self.command("stop", reason)
+                self.panel.update("error", reason)
+
+        callAfter(halt)
+
+    def on_event(self, env: DesktopEnvironment, event: Event):
+        self.displayed.clear()
+        if event.role == "user":
+            env.acknowledge()
+        elif event.role == "observation":
+            self.update(env, "tool", f"{event.name} · {event.text}")
+        else:
+            label = f"{event.call_id} · {event.name} ({event.status})"
+            self.update(env, "tool", f"{label} · {event.text}" if event.text else label)
+            if not env.tools_running:
+                self.update(env, "status", "Thinking...")
+
+    def update(self, env: DesktopEnvironment, kind: str, text: str | None = None):
+        env.check()
+        revision = env.accepted
+        if kind in ("reasoning", "reply"):
+            if not text or self.displayed.get(kind) == text:
+                return
+            new = kind not in self.displayed
+            self.displayed[kind] = text
+            if new:
+                kind = f"new_{kind}"
+        elif kind == "ready":
+            text = self.displayed.get("reply", "Ready")
+
+        def deliver():
+            if env is not self.env or env.cancelled.is_set():
+                return
+            if kind == "tool" or (revision == self.sent and not self.paused):
+                self.panel.update(kind, text)
+
+        callAfter(deliver)
+
+    async def avoid(self, env: DesktopEnvironment, rect):
+        env.check_action()
+        moved = Future()
+
+        def move_panel():
+            if not moved.set_running_or_notify_cancel():
+                return
+            try:
+                moved.set_result(env.active and self.panel.avoid(rect))
+            except Exception as exc:
+                moved.set_exception(exc)
+
+        callAfter(move_panel)
+        visible = await asyncio.wrap_future(moved)
+        env.check_action()
+        if not visible:
+            raise RuntimeError("The panel covers the target. Move it and try again.")
 
     def _worker(self):
         asyncio.set_event_loop(self.loop)
@@ -117,187 +179,62 @@ class Session:
 
     async def serve(self):
         running = None
-        async with aclosing(self.runtime.backend):
-            while True:
-                command, env, text = await self.commands.get()
-                if env is None:  # Stop or Quit. Finish cleanup before starting another stream.
-                    if running:
-                        running.cancel()
-                        await asyncio.gather(running, return_exceptions=True)
-                        running = None
-                    if command == "quit":
-                        return
-                elif not env.cancelled.is_set():
-                    env.accept(command, text)
-                    if running is None:
-                        running = asyncio.create_task(self.run(env))
+        pending = []
+        while True:
+            command, cancelled, text = await self.commands.get()
+            if command in ("stop", "quit"):
+                if running:
+                    running.cancel()
+                    await asyncio.gather(running, return_exceptions=True)
+                    running = None
+                self.env = None
+                pending.clear()
+                if command == "quit":
+                    return
+            elif cancelled.is_set():
+                continue
+            elif self.env is not None:
+                if self.env.finish_reason is None:
+                    self.env.accept(command, text)
+            else:
+                pending.append((command, text))
+                if running is None:
+                    running = asyncio.create_task(self.run(cancelled, pending))
 
-    async def run(self, env):
-        trajectory = Trajectory()
+    async def run(self, cancelled, pending):
         try:
-            with objc.autorelease_pool():
-                async with aclosing(self.runtime.stream(env, trajectory)) as stream:
-                    async for item in stream:
-                        if isinstance(item, Event):
-                            env.on_event(item)
-                        elif env.active and trajectory.reply_text:
-                            thought, answer = self.runtime.protocol.preview(trajectory.reply_text)
-                            env.show_text("reasoning", thought)
-                            env.show_text("reply", answer)
-            if not env.cancelled.is_set():
-                env.stop(f"Task stopped ({trajectory.finish_reason}).")
+            async with VLLMBackend(
+                model="Qwen3.8-27B", base_url="http://localhost:8000/v1"
+            ) as backend:
+                if cancelled.is_set():
+                    return
+                runtime = Runtime(backend, Qwen3p8Protocol(system=SYSTEM))
+                self.env = env = DesktopEnvironment(self, cancelled, backend)
+                for command, text in pending:
+                    env.accept(command, text)
+                pending.clear()
+
+                trajectory = Trajectory()
+                with objc.autorelease_pool():
+                    async with aclosing(runtime.stream(env, trajectory)) as stream:
+                        async for item in stream:
+                            if isinstance(item, Event):
+                                self.on_event(env, item)
+                            elif env.active and trajectory.reply_text:
+                                thought, answer = runtime.protocol.preview(trajectory.reply_text)
+                                self.update(env, "reasoning", thought)
+                                self.update(env, "reply", answer)
+            if trajectory.finish_reason == "length":
+                self.stop(cancelled, "Token limit reached. Send a shorter request to start over.")
+            elif not cancelled.is_set():
+                self.stop(cancelled, f"Task stopped ({trajectory.finish_reason}).")
+        except (CompactionError, ContextTooLongError) as exc:
+            self.stop(cancelled, f"{exc}. Send a new request to start over.")
         except Exception as exc:  # Do not expose server payloads.
-            env.stop(f"Task stopped ({type(exc).__name__}). Check the connection and permissions.")
-
-
-class DesktopEnvironment(Environment):
-    """Handle panel input, screen observations and desktop permissions."""
-
-    def __init__(self, session, backend):
-        self.session = session
-        self.cancelled = Flag()
-        # AppKit blocks stale actions immediately, before the worker handles the command.
-        self.sent = 0
-        self.accepted = 0
-        self.displayed = {}
-        self.desktop = Desktop(backend, self)
-        self.monitor = None
-        super().__init__(
-            tools=[
-                tools.GetMousePosition(self.desktop),
-                tools.DescribeScreen(self.desktop),
-                tools.LocateElement(self.desktop),
-                tools.ListWindows(self.desktop),
-                tools.GetActiveWindow(self.desktop),
-                tools.OpenApp(self.desktop),
-                tools.FocusWindow(self.desktop),
-                tools.MouseMove(self.desktop),
-                tools.MouseClick(self.desktop),
-                tools.MouseDrag(self.desktop),
-                tools.MouseScroll(self.desktop),
-                tools.TypeText(self.desktop),
-                tools.PressKey(self.desktop),
-                tools.Hotkey(self.desktop),
-                Wait(),
-            ],
-            interactive=True,
-            compact_after_tokens=int(os.getenv("OPENINTERLEAVE_COMPACT_AFTER_TOKENS", "96000")),
-        )
-
-    def accept(self, command, text):
-        self.stop_monitor()
-        if command == "pause":
-            self.pause()
-            return
-        self.desktop.forget_targets()
-        if command == "send":
-            self.user(text)
-        else:
-            # A resume invalidates old targets without interrupting a pending wait.
-            self.observe("screen", f"Resumed at revision {self.desktop.revision}. Targets expired.")
-            self.acknowledge()
-        self.resume()
-
-    def acknowledge(self):
-        if self.accepted < self.sent:
-            self.accepted += 1
-        if self.active and self.monitor is None and os.getenv("OPENINTERLEAVE_WATCH_SCREEN") == "1":
-            self.update("tool", "Watching screen changes locally")
-            self.monitor = self.watch("screen", self.desktop.screen_changes())
-
-    def stop_monitor(self):
-        if self.monitor is not None:
-            self.monitor.cancel()
-            self.monitor = None
-
-    def can_dispatch(self, events):
-        return (
-            self.active
-            and super().can_dispatch(events)
-            and not any(e.role == "observation" for e in events)
-        )
-
-    def on_event(self, event):
-        self.check()
-        self.displayed.clear()
-        if event.role == "user":
-            self.acknowledge()
-        elif event.role == "observation":
-            self.update("tool", f"{event.name} · {event.text}")
-        else:
-            label = f"{event.call_id} · {event.name} ({event.status})"
-            self.update("tool", f"{label} · {event.text}" if event.text else label)
-            if not self.tools_running:
-                self.update("status", "Thinking...")
-
-    def show_text(self, kind, text):
-        if text and text != self.displayed.get(kind):
-            self.update(kind if kind in self.displayed else f"new_{kind}", text)
-            self.displayed[kind] = text
-
-    def on_idle(self):
-        self.stop_monitor()
-        self.update("ready", self.displayed.get("reply", "Ready"))
-
-    def check(self):
-        if self.cancelled.is_set():
-            raise asyncio.CancelledError
-
-    @property
-    def active(self):
-        return (
-            not self.cancelled.is_set() and not self.session.paused and self.accepted == self.sent
-        )
-
-    def check_action(self):
-        if not self.active:
-            raise asyncio.CancelledError
-
-    def check_control(self):
-        self.check_action()
-        missing = native.missing_permissions()
-        if missing:
-            raise RuntimeError(f"Click Permissions and enable {missing} to control the desktop.")
-
-    def update(self, kind, text):
-        self.check()
-        revision = self.accepted
-
-        def deliver():
-            if self.cancelled.is_set():
-                return
-            if kind == "tool" or (revision == self.sent and not self.session.paused):
-                self.session.panel.update(kind, text)
-
-        callAfter(deliver)
-
-    async def avoid(self, rect):
-        self.check_action()
-        moved = Future()
-
-        def move_panel():
-            if not moved.set_running_or_notify_cancel():
-                return
-            try:
-                moved.set_result(self.active and self.session.panel.avoid(rect))
-            except Exception as exc:
-                moved.set_exception(exc)
-
-        callAfter(move_panel)
-        visible = await asyncio.wrap_future(moved)
-        self.check_action()
-        if not visible:
-            raise RuntimeError("The panel covers the target. Move it and try again.")
-
-    def stop(self, reason):
-        self.cancelled.set()
-
-        def halt():
-            if self.session.current is self:
-                self.session.command("stop", reason)
-                self.session.panel.update("error", reason)
-
-        callAfter(halt)
+            self.stop(
+                cancelled,
+                f"Task stopped ({type(exc).__name__}). Check the connection and permissions.",
+            )
 
 
 if __name__ == "__main__":

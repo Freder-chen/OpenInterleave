@@ -4,7 +4,9 @@ OpenInterleave is a Python runtime for agents that accept new input while genera
 
 ## Design
 
-Runtime streams token IDs and text from vLLM. Tools run concurrently, and Environment delivers each result as it arrives. A user message or tool result interrupts the active stream. Runtime appends the event to the tokens generated so far and resumes generation.
+Runtime streams token IDs and text from vLLM. User messages and tool results interrupt generation. Runtime appends each event to the accepted tokens and resumes.
+
+Tools run concurrently. Environment delivers results as they arrive and reports which calls are still running. Later replies reuse identical in-flight calls.
 
 ![A user interrupts generation while a background read continues.](assets/architecture.svg)
 
@@ -18,29 +20,25 @@ pip install -e '.[example]'  # Runtime and all examples
 
 ## Quick start
 
-Serve `Qwen3.8-27B` with vLLM, then run the code below. The second message arrives after 8 generated tokens.
+Serve `Qwen3.8-27B` with [vLLM 0.32.0+](https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/renderers/params.py#L208-L220).
 
 ```python
 import asyncio
-from contextlib import aclosing
 
 from openinterleave import Environment, Event, Runtime, Trajectory
-from openinterleave.backend import OpenAICompletionsBackend
+from openinterleave.backend import VLLMBackend
 from openinterleave.protocol import Qwen3p8Protocol
 
 
 async def main():
-    backend = OpenAICompletionsBackend(
-        model="Qwen3.8-27B", base_url="http://localhost:8000/v1"
-    )
-    runtime = Runtime(backend, Qwen3p8Protocol())
     env = Environment()
     trajectory = Trajectory()
 
     env.user("Plan a detailed seven-day trip to Japan.")
     env.user("Change of plan. Just name the capital of that country.", at=8)
 
-    async with aclosing(backend):
+    async with VLLMBackend(model="Qwen3.8-27B", base_url="http://localhost:8000/v1") as backend:
+        runtime = Runtime(backend, Qwen3p8Protocol())
         async for item in runtime.stream(env, trajectory):
             if isinstance(item, Event):
                 if item.interrupted:

@@ -2,10 +2,9 @@
 
 import asyncio
 import json
-from contextlib import AsyncExitStack
 
 from openinterleave import Environment, Event, Runtime, Tool, Trajectory, Wait
-from openinterleave.backend import OpenAICompletionsBackend
+from openinterleave.backend import VLLMBackend
 from openinterleave.protocol import Qwen3p8Protocol
 
 
@@ -14,7 +13,7 @@ class SearchFlights(Tool):
     description = "List today's sample flights from Beijing to Shanghai."
     read_only = True
 
-    async def call(self, arguments, context=None):
+    async def call(self, arguments):
         # This sample data stands in for a slow, read-only service.
         await asyncio.sleep(1)
         return json.dumps(
@@ -27,8 +26,6 @@ class SearchFlights(Tool):
 
 
 async def main():
-    backend = OpenAICompletionsBackend(model="Qwen3.8-27B", base_url="http://localhost:8000/v1")
-    runtime = Runtime(backend, Qwen3p8Protocol())
     env = Environment(tools=[SearchFlights(), Wait()])
     trajectory = Trajectory()
     env.user(
@@ -37,18 +34,22 @@ async def main():
     )
     update = "Only afternoon departures under CNY 1000. Give just the matching flight number."
 
-    async with AsyncExitStack() as stack:
-        stack.push_async_callback(backend.aclose)
-        async for item in runtime.stream(env, trajectory):
-            if isinstance(item, Event):
-                label = f"{item.call_id} {item.name} ({item.status})" if item.call_id else "User"
-                print(f"{label} > {item.text}" if item.text else label)
-            elif update and env.tools_running:
-                # Simulate input arriving during the lookup while generation continues.
-                print("Searching...")
-                timer = asyncio.get_running_loop().call_later(0.1, env.user, update)
-                stack.callback(timer.cancel)
-                update = None
+    async with VLLMBackend(model="Qwen3.8-27B", base_url="http://localhost:8000/v1") as backend:
+        runtime = Runtime(backend, Qwen3p8Protocol())
+        timer = None
+        try:
+            async for item in runtime.stream(env, trajectory):
+                if isinstance(item, Event):
+                    label = (
+                        f"{item.call_id} {item.name} ({item.status})" if item.call_id else "User"
+                    )
+                    print(f"{label} > {item.text}" if item.text else label)
+                elif timer is None and env.tools_running:
+                    print("Searching...")
+                    timer = asyncio.get_running_loop().call_later(0.1, env.user, update)
+        finally:
+            if timer:
+                timer.cancel()
 
         _, answer = runtime.protocol.split_reply(trajectory.reply_text or "")
         print("Assistant >", answer)

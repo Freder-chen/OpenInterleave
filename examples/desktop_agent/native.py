@@ -113,6 +113,26 @@ def screen_changed(before, after):
     )
 
 
+def target_pixels(frame, display_id, x, y):
+    """Sample a 96 × 40 point region in the image the model saw."""
+    layout, images = frame
+    for display, jpeg in zip(layout, images, strict=True):
+        if display["display_id"] != display_id:
+            continue
+        with objc.autorelease_pool():
+            source = CG.CGImageSourceCreateWithData(jpeg, None)
+            image = CG.CGImageSourceCreateImageAtIndex(source, 0, None) if source else None
+            if image is None:
+                break
+            sx = CG.CGImageGetWidth(image) / display["width"]
+            sy = CG.CGImageGetHeight(image) / display["height"]
+            origin = ((x - display["x"] - 48) * sx, (y - display["y"] - 20) * sy)
+            crop = CG.CGImageCreateWithImageInRect(image, (origin, (96 * sx, 40 * sy)))
+            if crop is not None:
+                return bytes(CG.CGDataProviderCopyData(CG.CGImageGetDataProvider(crop)))
+    raise RuntimeError("Cannot verify the target. Locate it again.")
+
+
 async def _image(display, bounds, excluded, preview):
     # Excluding the entire process also covers popovers opened during capture.
     with objc.autorelease_pool():
@@ -437,7 +457,7 @@ def _key(code, down, flags=0, text=""):
     return event
 
 
-async def hotkey(keys, check):
+def parse_hotkey(keys):
     if not keys or not all(isinstance(k, str) for k in keys):
         raise ValueError("Expected key names")
     *modifiers, key = [k.lower() for k in keys]
@@ -447,6 +467,11 @@ async def hotkey(keys, check):
         or not set(modifiers) <= _MODIFIERS.keys()
     ):
         raise ValueError("Expected unique cmd, shift, alt or ctrl modifiers and a final key")
+    return modifiers, key
+
+
+async def hotkey(keys, check):
+    modifiers, key = parse_hotkey(keys)
     flags = 0
     releases = []
     try:
@@ -465,9 +490,13 @@ async def hotkey(keys, check):
             _post(release)
 
 
-async def type_text(text, check):
+def validate_text(text):
     if not text or any(ord(c) < 32 or 127 <= ord(c) <= 159 or c in "\u2028\u2029" for c in text):
         raise ValueError("Use press_key for control characters")
+
+
+async def type_text(text, check):
+    validate_text(text)
     focused = _focused()
     if focused is None or _attribute(focused, "AXSubrole") == "AXSecureTextField":
         raise RuntimeError("Missing or secure input target")

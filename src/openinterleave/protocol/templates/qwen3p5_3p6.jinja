@@ -76,7 +76,7 @@
         {%- endif %}
     {%- endif %}
 {%- endfor %}
-{%- if not continuation and ns.multi_step_tool %}
+{%- if qwen36 and not continuation and ns.multi_step_tool %}
     {{- raise_exception('No user query found in messages.') }}
 {%- endif %}
 {%- for message in messages %}
@@ -98,7 +98,7 @@
             {%- endif %}
         {%- endif %}
         {%- set reasoning_content = reasoning_content|trim %}
-        {%- if (preserve_thinking is defined and preserve_thinking is true) or (loop.index0 > ns.last_query_index) %}
+        {%- if loop.index0 > ns.last_query_index or (qwen36 and preserve_thinking is true) %}
             {{- '<|im_start|>' + message.role + '\n<think>\n' + reasoning_content + '\n</think>\n\n' + content }}
         {%- else %}
             {{- '<|im_start|>' + message.role + '\n' + content }}
@@ -120,8 +120,11 @@
                 {%- if tool_call.arguments is defined %}
                     {%- for args_name, args_value in tool_call.arguments|items %}
                         {{- '<parameter=' + args_name + '>\n' }}
-                        {%- set args_value = args_value | string if args_value is string else args_value | tojson | safe %}
-                        {{- args_value }}
+                        {%- if args_value is string or (not qwen36 and args_value is not mapping and args_value is not sequence) %}
+                            {{- args_value | string }}
+                        {%- else %}
+                            {{- args_value | tojson | safe }}
+                        {%- endif %}
                         {{- '\n</parameter>\n' }}
                     {%- endfor %}
                 {%- endif %}
@@ -130,15 +133,13 @@
         {%- endif %}
         {{- '<|im_end|>\n' }}
     {%- elif message.role == "tool" %}
-        {%- if (continuation and loop.first) or (loop.previtem and loop.previtem.role != "tool") %}
+        {%- if (loop.first and (continuation or not qwen36)) or (loop.previtem and loop.previtem.role != "tool") %}
             {{- '<|im_start|>user' }}
         {%- endif %}
         {{- '\n<tool_response>\n' }}
         {{- content }}
         {{- '\n</tool_response>' }}
-        {%- if not loop.last and loop.nextitem.role != "tool" %}
-            {{- '<|im_end|>\n' }}
-        {%- elif loop.last %}
+        {%- if loop.last or loop.nextitem.role != "tool" %}
             {{- '<|im_end|>\n' }}
         {%- endif %}
     {%- else %}
@@ -147,7 +148,7 @@
 {%- endfor %}
 {%- if add_generation_prompt %}
     {{- '<|im_start|>assistant\n' }}
-    {%- if enable_thinking is defined and enable_thinking is false %}
+    {%- if enable_thinking is false or (not qwen36 and enable_thinking is not true) %}
         {{- '<think>\n\n</think>\n\n' }}
     {%- else %}
         {{- '<think>\n' }}

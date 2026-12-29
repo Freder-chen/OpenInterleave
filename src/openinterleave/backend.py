@@ -1,4 +1,4 @@
-"""Tokenization and token-level generation on the same vLLM server."""
+"""Tokenization and token-level generation on vLLM 0.32.0 or later."""
 
 from collections.abc import AsyncGenerator
 from typing import Any, Dict
@@ -6,8 +6,10 @@ from typing import Any, Dict
 from openai import AsyncOpenAI
 
 
-class OpenAICompletionsBackend:
+class VLLMBackend:
     """Stream token IDs and text from the same vLLM request."""
+
+    max_model_len: int
 
     def __init__(
         self,
@@ -25,17 +27,28 @@ class OpenAICompletionsBackend:
             max_retries=0,
         )
 
-    async def aclose(self):
+    async def __aenter__(self) -> "VLLMBackend":
+        try:
+            models = await self.client.models.list()
+            model = next((m for m in models.data if m.id == self.model), None)
+            limit = getattr(model, "max_model_len", None)
+            if type(limit) is not int or limit <= 0:
+                raise ValueError(f"/v1/models did not report max_model_len for {self.model!r}")
+            self.max_model_len = limit
+            return self
+        except BaseException:
+            await self.client.close()
+            raise
+
+    async def __aexit__(self, *exc) -> None:
         await self.client.close()
 
-    async def tokenize(self, prompt: str | None = None, **options) -> list[int]:
-        """Encode text or chat messages without adding another start token."""
-        if prompt is not None:
-            options["prompt"] = prompt
+    async def tokenize(self, prompt: str) -> list[int]:
+        """Encode an already rendered prompt."""
         # vLLM mounts both tokenizer routes one level above the OpenAI base URL.
         result = await self.client.post(
             "../tokenize",
-            body={"model": self.model, "add_special_tokens": False, **options},
+            body={"model": self.model, "prompt": prompt, "add_special_tokens": False},
             cast_to=Dict[str, Any],
         )
         return result["tokens"]
@@ -51,15 +64,17 @@ class OpenAICompletionsBackend:
         return result["prompt"]
 
     async def generate_tokens(
-        self, token_ids: list[int], *, max_tokens: int | None = None, extra_body: dict | None = None
+        self, token_ids: list[int], *, extra_body: dict | None = None
     ) -> AsyncGenerator[tuple[list[int], str, str | None], None]:
+        """Stream one completion. vLLM limits output to the remaining context."""
         response = await self.client.completions.create(
             model=self.model,
             prompt=token_ids,
             stream=True,
-            max_tokens=max_tokens,
             extra_body=dict(
                 extra_body or {},
+                n=1,
+                max_tokens=self.max_model_len,
                 add_special_tokens=False,
                 return_token_ids=True,
                 skip_special_tokens=False,

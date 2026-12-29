@@ -189,6 +189,19 @@ class _QwenProtocol(ModelProtocol):
         reasoning, answer = self.split_reply(text)
         return _preview_text(reasoning), _preview_text(answer) if answer is not None else None
 
+    def has_tool_call(self, token_ids, start):
+        # A stream can be interrupted after a tool block but before the turn ends.
+        if self._call_start is None:
+            return False
+        try:
+            if self.thinking:
+                start = token_ids.index(self._think_end, start) + 1
+            start = token_ids.index(self._call_start, start)
+            token_ids.index(self._call_end, start + 1)
+            return True
+        except ValueError:
+            return False
+
     def calls(self, text: str, *, tools=(), token_ids=None) -> list[tuple[str, dict]]:
         _, visible = self.split_reply(text)
         if visible is None:
@@ -215,12 +228,13 @@ class Qwen3Protocol(_QwenProtocol):
     _calls = staticmethod(_json_calls)
 
 
+# Keep version defaults separate. Jinja caches templates by name per environment.
 class Qwen3p5Protocol(_QwenProtocol):
-    chat_template = templates.get_template("qwen3p5.jinja")
+    chat_template = templates.overlay().get_template("qwen3p5_3p6.jinja", globals={"qwen36": False})
 
 
 class Qwen3p6Protocol(_QwenProtocol):
-    chat_template = templates.get_template("qwen3p6.jinja")
+    chat_template = templates.overlay().get_template("qwen3p5_3p6.jinja", globals={"qwen36": True})
 
 
 class Qwen3p8Protocol(_QwenProtocol):

@@ -1,12 +1,11 @@
 """Model interface for streaming, tool calls and context compaction."""
 
-from typing import Protocol, runtime_checkable
+from typing import Protocol
 
-from ..backend import OpenAICompletionsBackend
+from ..backend import VLLMBackend
 from ..environment import Event
 
 
-@runtime_checkable
 class ModelProtocol(Protocol):
     """Encode new input and interpret model output without rewriting session history."""
 
@@ -14,7 +13,7 @@ class ModelProtocol(Protocol):
 
     async def encode(
         self,
-        backend: OpenAICompletionsBackend,
+        backend: VLLMBackend,
         history: list[int],
         events: list[Event],
         tools: list[dict],
@@ -30,6 +29,10 @@ class ModelProtocol(Protocol):
 
     def preview(self, text: str) -> tuple[str, str | None]:
         """Return displayable reasoning and answer text while a reply is in progress."""
+        ...
+
+    def has_tool_call(self, token_ids: list[int], start: int) -> bool:
+        """Check for a closed tool block in an interrupted reply."""
         ...
 
     def calls(

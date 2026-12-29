@@ -1,5 +1,7 @@
 """Scrollable conversation with a separate, always editable prompt."""
 
+from contextlib import aclosing
+
 from prompt_toolkit import Application
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.key_binding import KeyBindings
@@ -8,7 +10,7 @@ from prompt_toolkit.mouse_events import MouseEventType
 from prompt_toolkit.widgets import Label, TextArea
 from wcwidth import wrap
 
-from openinterleave import Event
+from openinterleave import CompactionError, ContextTooLongError, Environment, Event, Trajectory
 
 MUTED = "fg:ansibrightblack"
 ACCENT = "bold fg:ansicyan"
@@ -87,7 +89,8 @@ class Transcript(UIControl):
             return NotImplemented
 
 
-async def interact(root, env, stream, trajectory, protocol):
+async def interact(workspace, runtime, tools):
+    env = None
     chat = Transcript()
     prompt = TextArea(
         prompt=[(ACCENT, "› ")], height=Dimension(min=1, max=4), dont_extend_height=True
@@ -101,6 +104,8 @@ async def interact(root, env, stream, trajectory, protocol):
             event.app.exit()
             return
         if text:
+            if env is None or env.finish_reason is not None:
+                return
             env.user(text)
             chat.append(ACCENT, f"\n› {text}")
             chat.top = None
@@ -118,7 +123,7 @@ async def interact(root, env, stream, trajectory, protocol):
         chat.scroll(-step if event.key_sequence[0].key == "pageup" else step)
 
     title = Label(
-        [(ACCENT, "OpenInterleave"), ("", f" · {safe_text(str(root))}")], wrap_lines=False
+        [(ACCENT, "OpenInterleave"), ("", f" · {safe_text(str(workspace.root))}")], wrap_lines=False
     )
     layout = HSplit(
         [
@@ -138,20 +143,39 @@ async def interact(root, env, stream, trajectory, protocol):
     )
 
     async def consume():
-        try:
-            async for item in stream:
-                if isinstance(item, Event):
-                    chat.event(item)
-                elif trajectory.reply_text:
-                    chat.preview(*protocol.preview(trajectory.reply_text))
-                app.invalidate()
-        except Exception as error:
-            app.exit(exception=error)
-        else:
-            app.exit()
+        nonlocal env
+        while not app.is_done:
+            env = Environment(
+                tools,
+                interactive=True,
+                compact_after_tokens=int(0.7 * runtime.backend.max_model_len),
+            )
+            trajectory = Trajectory()
+            try:
+                env.watch("workspace", workspace.changes())
+                async with aclosing(runtime.stream(env, trajectory)) as stream:
+                    async for item in stream:
+                        if isinstance(item, Event):
+                            chat.event(item)
+                        elif trajectory.reply_text:
+                            chat.preview(*runtime.protocol.preview(trajectory.reply_text))
+                        app.invalidate()
+            except (CompactionError, ContextTooLongError) as error:
+                message = str(error)
+            except Exception as error:
+                app.exit(exception=error)
+                return
+            else:
+                if trajectory.finish_reason != "length":
+                    app.exit(result=trajectory.finish_reason)
+                    return
+                message = "Generation reached the token limit"
+            chat.append("fg:ansired", f"{message}. Send a new request to start over.")
+            chat.top = None
+            app.invalidate()
 
     def start():
         # Register after the application resets its tasks so exit joins the stream.
         app.create_background_task(consume())
 
-    await app.run_async(pre_run=start, set_exception_handler=False)
+    return await app.run_async(pre_run=start, set_exception_handler=False)

@@ -1,11 +1,10 @@
 """Stream user messages, tool results and model tokens."""
 
-import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 
-from .backend import OpenAICompletionsBackend
+from .backend import VLLMBackend
 from .context import Compactor
 from .environment import Environment, Event
 from .protocol.base import ModelProtocol
@@ -21,16 +20,24 @@ class Trajectory:
     context_start: int = 0
     # Accumulated text for the current reply. Token IDs remain the authoritative history.
     reply_text: str | None = field(default=None, repr=False)
+    context_prefix: list[int] = field(default_factory=list, repr=False)
+    call_count: int = 0
 
     @property
     def context(self) -> list[int]:
-        return self.token_ids[self.context_start :] if self.context_start else self.token_ids
+        """Use the original history until the first successful compaction."""
+        if not self.context_start:
+            return self.token_ids
+        # Prepend the handoff in place instead of copying the tail twice.
+        prompt = self.token_ids[self.context_start :]
+        prompt[:0] = self.context_prefix
+        return prompt
 
 
 class Runtime:
     """Share the backend and protocol across independent sessions."""
 
-    def __init__(self, backend: OpenAICompletionsBackend, protocol: ModelProtocol) -> None:
+    def __init__(self, backend: VLLMBackend, protocol: ModelProtocol) -> None:
         self.backend = backend
         self.protocol = protocol
 
@@ -43,15 +50,15 @@ class Runtime:
     ) -> AsyncGenerator[Event | list[int], None]:
         """Yield accepted events and reply tokens. Only streamed replies advance the clock."""
         trajectory.finish_reason = trajectory.reply_text = None
-        history = trajectory.token_ids
-        compactor = Compactor(self.backend, self.protocol, env)
-        decoding = False
-        events = []
+        env.resume_call_ids(trajectory.call_count)
+        compactor = Compactor(self.backend, self.protocol, env, trajectory)
+        idle = True
         chunk = None
+        events = []
         try:
             while env.finish_reason is None:
                 if not events:
-                    events = await env.receive(idle=not decoding)
+                    events = await env.receive(idle=idle)
                 elif env.paused:
                     events.extend(await env.receive() or ())
                 if env.finish_reason is not None:
@@ -61,89 +68,95 @@ class Runtime:
                     return
 
                 if events:
-                    trajectory.reply_text = ""
-                    start = len(history)
-                    ids = await env.request(
-                        self.protocol.encode(self.backend, history, events, env.schemas)
-                    )
-                    if ids is None:
-                        return
-                    history.extend(ids)
-                    if decoding:
+                    trajectory.reply_text = None
+                    if not idle:
                         i = next((i for i, e in enumerate(events) if e.role == "user"), 0)
                         events[i] = replace(events[i], interrupted=True)
-                        decoding = False
+                        if env.schemas and self.protocol.has_tool_call(
+                            trajectory.token_ids, trajectory.reply_start
+                        ):
+                            message = "New input arrived. No tools ran for the preceding reply."
+                            events.insert(
+                                0,
+                                Event("observation", message, name="dispatch", status="cancelled"),
+                            )
+                        idle = True
+                    await compactor.add_events(events, extra_body=extra_body)
                     for event in events:
                         if env.finish_reason is not None:
                             return
                         yield event
-                    await asyncio.sleep(0)
-                    # Input can arrive during encoding, delivery or compaction.
-                    refresh = await compactor.compact(
-                        trajectory, events, start, extra_body=extra_body
-                    )
-                    events = await env.receive(boundary=refresh)
+                    events = await env.receive(boundary=False)
                     if events or env.finish_reason is not None:
                         continue
-                    history.extend(self.protocol.start_reply(history))
-                    trajectory.reply_start = len(history)
-                elif len(history) > trajectory.reply_start:
-                    # A bare resume continues the same reply across two decoder states.
-                    trajectory.reply_text = None
 
-                decoding = True
-                request = self.backend.generate_tokens(
-                    trajectory.context, max_tokens=env.decode_limit(), extra_body=extra_body
-                )
+                threshold = env.compact_after_tokens
+                prompt = compactor.start_reply(resume=not idle)
+                if prompt is None:
+                    trajectory.finish_reason = "length"
+                    return
+                idle = False
+                resumed = len(trajectory.token_ids) > trajectory.reply_start
+                request = self.backend.generate_tokens(prompt, extra_body=extra_body)
                 async with aclosing(request):
                     while part := await env.request(anext(request), optional=True):
                         chunk, text, reason = part
-                        # An input scheduled during this read can split the returned delta.
+                        # A streamed delta can span a scheduled input. Keep only the prefix.
                         limit = env.decode_limit()
                         if limit is not None and len(chunk) > limit:
                             chunk, text, reason = chunk[:limit], "", None
-                        elif len(chunk) == limit and reason == "length":
-                            reason = None
                         if chunk and chunk[-1] in self.protocol.stop_ids:
                             reason = "stop"
 
-                        events = await env.receive(chunk, boundary=reason == "stop")
-                        if env.finish_reason is not None:
-                            return
-                        history.extend(chunk)
+                        events = await env.receive(chunk, boundary=False)
+                        compactor.add_tokens(chunk)
                         if trajectory.reply_text is not None:
                             trajectory.reply_text += text
-                        if events or reason or len(chunk) == limit:
+                        needs_space = threshold and len(prompt) > threshold
+                        if events or reason or needs_space:
                             break
                         yield chunk
                     else:
                         # Input arrived while waiting for the response or its next delta.
                         continue
 
+                if env.finish_reason is not None:
+                    return
                 if reason == "stop":
-                    decoding = False
-                    await self._finish_reply(env, trajectory, events)
-                elif events:
-                    trajectory.reply_text = None
+                    if resumed:
+                        # A stream boundary can split a multibyte character.
+                        trajectory.reply_text = None
+                    idle = await self._finish_reply(env, trajectory, events)
+                elif needs_space and reason in (None, "length"):
+                    yield chunk
+                    # The stream is closed. Drain queued input only after the summary.
+                    if env.finish_reason is None:
+                        await compactor.compact(extra_body=extra_body)
+                    continue
                 else:
-                    # The server reached its own limit. Never dispatch a truncated tool call.
-                    trajectory.finish_reason = reason
+                    trajectory.reply_text = None
                 if env.finish_reason is not None:
                     return
                 yield chunk
-                if trajectory.finish_reason:
-                    return
+
+                if reason != "stop" and not events:
+                    # Pick up input sent during close or yield.
+                    events = await env.receive(boundary=False)
+                    if not events:
+                        trajectory.finish_reason = reason
+                        return
         except Exception:
             trajectory.finish_reason = "error"
             raise
         finally:
-            if decoding:
+            if not idle:
                 trajectory.reply_text = None
+            trajectory.call_count = env.call_count
             trajectory.finish_reason = env.finish_reason or trajectory.finish_reason or "cancelled"
             await env.close(reason=trajectory.finish_reason)
 
-    async def _finish_reply(self, env, trajectory, events) -> None:
-        """Only a complete, current reply can dispatch tools."""
+    async def _finish_reply(self, env, trajectory, events) -> bool:
+        """Return whether to idle or process an interruption before dispatch."""
         tokens = trajectory.token_ids[trajectory.reply_start :]
         if not tokens or (len(tokens) == 1 and tokens[0] in self.protocol.stop_ids):
             trajectory.reply_text = None
@@ -152,19 +165,19 @@ class Runtime:
         events.extend(await env.receive() or ())
         if not env.can_dispatch(events):
             trajectory.reply_text = None
-            return
+            return not events
         if not env.schemas:
-            return
+            return True
         reply = trajectory.reply_text or ""
         try:
             calls = self.protocol.calls(reply, tools=env.schemas, token_ids=tokens) if reply else []
-            if not calls and env.action_retries and not self.protocol.split_reply(reply)[1]:
-                if events or env.tools_running:
-                    return
+            if not calls and env.needs_correction and not self.protocol.split_reply(reply)[1]:
                 raise ValueError("The revised reply was empty")
             env.submit(calls)
             if calls:
+                trajectory.call_count = env.call_count
                 # A tool request can end a one-shot session without a final answer.
                 trajectory.reply_text = None
         except ValueError as error:
             events.append(env.invalid_action(error))
+        return True

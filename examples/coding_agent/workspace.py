@@ -40,7 +40,6 @@ class Workspace:
         self.prefix = os.fsdecode(prefix).removesuffix("\n")
         self.actions = asyncio.Lock()
         self._watched = {}
-        self._outdated = set()
 
     def git(self, *args, data=b"") -> bytes:
         result = subprocess.run(
@@ -79,10 +78,18 @@ class Workspace:
             raise ToolError("Choose a path from search.")
         if start < 1:
             raise ToolError("Line numbers start at 1.")
+        version = self._stamp(path)
+        if version is None:
+            raise ToolError("File unavailable. Check the path and read it again.")
         text = self._read(path)
         lines = text.splitlines(keepends=True)
         page = "".join(lines[start - 1 : start + 119])
-        return {"path": path, "start": start, "lines": len(lines), "text": page[:MAX_OUTPUT]}
+        return {
+            "path": path,
+            "start": start,
+            "lines": len(lines),
+            "text": page[:MAX_OUTPUT],
+        }, version
 
     def search(self, query="", path=""):
         def matches():
@@ -112,14 +119,13 @@ class Workspace:
             raise ToolError("Use unified text diffs without renames, mode changes or binaries.")
         stats = self.git("apply", "--numstat", "-z", data=patch)
         # Git reports repository-relative paths even when the CLI runs in a subdirectory.
-        paths = [
-            entry.split("\t", 2)[2].removeprefix(self.prefix)
-            for entry in os.fsdecode(stats).split("\0")
-            if entry
-        ]
-        if not paths:
+        files = {}
+        for entry in os.fsdecode(stats).split("\0"):
+            if entry:
+                path = entry.split("\t", 2)[2].removeprefix(self.prefix)
+                files[path] = self._file(path)
+        if not files:
             raise ToolError("No files to patch.")
-        files = {path: self._file(path) for path in paths}
         names = b"".join(os.fsencode(f"./{path}\0") for path in files)
         if self.git("check-ignore", "-z", "--stdin", data=names):
             raise ToolError("Cannot patch an ignored file.")
@@ -130,6 +136,10 @@ class Workspace:
 
     async def apply(self, patch: bytes):
         paths = await asyncio.to_thread(self._patch_files, patch)
+        # Check every file against its last read before writing any part of the patch.
+        for path in paths:
+            if path in self._watched and self._stamp(path) != self._watched[path]:
+                raise ToolError(f"{path} changed on disk. Read it again before editing.")
         # Keep the final write on the event loop. A cancelled worker could otherwise edit later.
         self.git("apply", "--whitespace=nowarn", data=patch)
         for path in paths:
@@ -139,27 +149,29 @@ class Workspace:
     def _stamp(self, path):
         try:
             stat = self._file(path).stat()
-            return stat.st_ino, stat.st_mtime_ns, stat.st_size
+            return stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
         except (OSError, ValueError):
             return None
 
-    def track(self, path):
-        self._watched[path] = self._stamp(path)
-        self._outdated.discard(path)
+    def track(self, path, version=None):
+        current = self._stamp(path)
+        if version is not None and current != version:
+            raise ToolError("File changed while reading. Read it again before editing.")
+        self._watched[path] = current
 
     async def changes(self):
         """Coalesce external edits to files the agent has inspected."""
         revision = 0
+        previous = {}
         while True:
             await asyncio.sleep(1)
-            changed = []
-            for path, previous in self._watched.items():
-                stamp = self._stamp(path)
-                if previous != stamp:
-                    changed.append(path)
-                    self._watched[path] = stamp
-            if changed:
+            changed = {
+                path: stamp
+                for path, version in self._watched.items()
+                if (stamp := self._stamp(path)) != version
+            }
+            if changed and changed != previous:
                 revision += 1
-                self._outdated.update(changed)
-                files = ", ".join(sorted(self._outdated))
+                files = ", ".join(sorted(changed))
                 yield f"Workspace revision {revision}. Files changed on disk: {files}."
+            previous = changed

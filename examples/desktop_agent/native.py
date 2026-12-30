@@ -1,14 +1,24 @@
-"""Capture and operate the exact macOS window selected in the panel."""
+"""Discover macOS windows and operate one without bringing it forward."""
 
+import asyncio
 import json
 import os
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from uuid import uuid4
 
 import AppKit
 import ApplicationServices as AX
 import objc
 import Quartz as CG
-from cua_driver import ActionDeliveryMode, ActionEffect, ActionRoute, DriverError
+from cua_driver import (
+    ActionDeliveryMode,
+    ActionEffect,
+    ActionRoute,
+    CuaDriver,
+    DriverError,
+    DriverExecutionMode,
+)
 
 from openinterleave import ToolError
 
@@ -20,41 +30,81 @@ objc.loadBundleFunctions(
 
 
 def missing_permissions():
-    missing = []
-    if not CG.CGPreflightScreenCaptureAccess():
-        missing.append("Screen Recording")
-    if not AX.AXIsProcessTrusted():
-        missing.append("Accessibility")
-    return ", ".join(missing)
+    # CuaDriver.app captures windows. The panel uses Accessibility to check focus.
+    return "" if AX.AXIsProcessTrusted() else "Accessibility"
 
 
 def request_permissions():
-    if not CG.CGPreflightScreenCaptureAccess():
-        CG.CGRequestScreenCaptureAccess()
-        page = "Privacy_ScreenCapture"
-    elif not AX.AXIsProcessTrusted():
-        AX.AXIsProcessTrustedWithOptions({AX.kAXTrustedCheckOptionPrompt: True})
-        page = "Privacy_Accessibility"
-    else:
-        return
+    AX.AXIsProcessTrustedWithOptions({AX.kAXTrustedCheckOptionPrompt: True})
     url = AppKit.NSURL.URLWithString_(
-        "x-apple.systempreferences:com.apple.preference.security?" + page
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
     )
     AppKit.NSWorkspace.sharedWorkspace().openURL_(url)
 
 
-def list_windows():
-    """Only the local picker sees other apps and window titles."""
-    options = CG.kCGWindowListOptionOnScreenOnly | CG.kCGWindowListExcludeDesktopElements
-    windows = []
-    for info in CG.CGWindowListCopyWindowInfo(options, CG.kCGNullWindowID) or ():
-        pid = int(info[CG.kCGWindowOwnerPID])
-        if pid == os.getpid() or info[CG.kCGWindowLayer] != 0 or not info[CG.kCGWindowAlpha]:
+@asynccontextmanager
+async def driver_session():
+    """Share CuaDriver.app, but give each conversation its own cursor."""
+    driver = await asyncio.to_thread(CuaDriver.create)
+    if driver.execution_mode() != DriverExecutionMode.DAEMON:
+        await driver.shutdown()
+        raise ToolError("Install and start CuaDriver.app to use the agent cursor.")
+    session = f"OpenInterleave-{uuid4().hex[:6]}"
+
+    async def call(tool, args):
+        return await driver.call_tool(tool, json.dumps(dict(args, session=session)))
+
+    try:
+        await _data(call, "start_session", {})
+        await _data(call, "set_agent_cursor", {"enabled": True})
+        yield call
+    finally:
+        # Stop can arrive after the daemon starts a session but before it replies.
+        with suppress(DriverError):
+            await call("end_session", {})
+
+
+async def _data(call, tool, request):
+    try:
+        result = await call(tool, request)
+    except DriverError as error:
+        if tool == "start_session":
+            raise ToolError("Check CuaDriver.app and run cua-driver permissions grant.") from error
+        raise ToolError(f"{tool} failed. Check the target and permissions.") from error
+    if result.is_error:
+        raise ToolError(f"{tool} failed ({result.error_code or 'unavailable'}).")
+    return json.loads(result.structured_json or "{}"), result.images
+
+
+async def app_windows(call, tool, args):
+    """Use the driver's background launch and return only selectable windows."""
+    if tool == "launch_app":
+        request = {"name": args["name"].strip()}
+    else:
+        request = {"on_screen_only": True}
+        if app := args.get("app", "").strip():
+            request["app"] = app
+    data, _ = await _data(call, tool, request)
+    if data.get("self_activation_suppressed") is False:
+        return None
+
+    windows = {}
+    for item in data.get("windows") or ():
+        pid, wid = item.get("pid"), item.get("window_id")
+        if (
+            not pid
+            or not wid
+            or pid == os.getpid()
+            or item.get("kind") in ("window_sharing_indicator", "passive_popup")
+            or item.get("minimized")
+            or item.get("on_current_space") is False
+            or item.get("is_on_screen") is False
+        ):
             continue
-        window_id = int(info[CG.kCGWindowNumber])
-        app = info.get(CG.kCGWindowOwnerName, "App")
-        title = info.get(CG.kCGWindowName) or "Untitled"
-        windows.append((f"{app} · {title} (#{window_id})", {"pid": pid, "window_id": window_id}))
+        label = item.get("app_name") or data.get("name") or "App"
+        if ("app" in request or "name" in request) and item.get("title"):
+            label += " · " + " ".join(item["title"].split())[:120]
+        windows[wid] = (f"{label} (#{wid})", {"pid": pid, "window_id": wid})
     return windows
 
 
@@ -114,11 +164,10 @@ class Frame:
             return
 
         pointer = name in ("click", "drag")
-        front = _attribute(AX.AXUIElementCreateSystemWide(), "AXFocusedApplication")
-        if front is None:
-            raise ToolError("Cannot verify the foreground application.")
         app = AX.AXUIElementCreateApplication(window["pid"])
-        foreground = front == app
+        foreground = _attribute(app, "AXFrontmost")
+        if foreground is None:
+            raise ToolError("Cannot verify whether the target app is active.")
         if pointer and not foreground:
             return
         focus = _attribute(app, "AXFocusedUIElement")
@@ -133,18 +182,22 @@ class Frame:
         if name == "click" and args.get("button", "left") == "left" and args.get("count", 1) == 1:
             if button := _button_at(state, self, args["x"], args["y"]):
                 return button
-        focused = _attribute(front, "AXFocusedWindow")
+        focused = _attribute(app, "AXFocusedWindow")
         if (
             focused is None
             or _AXUIElementGetWindow is None
             or _AXUIElementGetWindow(focused, None) != (0, window["window_id"])
         ):
             raise ToolError("Cannot confirm that the selected window has keyboard focus.")
+        # A zero-length selection is still an insertion point.
         if self.selection is not None and (pointer or args.get("key") == "tab"):
-            raise ToolError("This action could move focus out of the active field.")
+            raise ToolError(
+                "This action could move the text caret or change the selection. "
+                "Ask the user to leave the text field. The window can stay in front."
+            )
 
 
-async def _window_state(driver, window, *, screenshot):
+async def _window_state(call, window, *, screenshot):
     request = dict(
         window,
         include_accessibility_tree=True,
@@ -152,24 +205,14 @@ async def _window_state(driver, window, *, screenshot):
         tree_format="elements",
         max_image_dimension=1600,
     )
-    try:
-        result = await driver.call_tool("get_window_state", json.dumps(request))
-    except DriverError as error:
-        raise ToolError(
-            "Cannot read the selected window. Check permissions or reselect it."
-        ) from error
-    state = json.loads(result.structured_json or "{}")
-    if (
-        result.is_error
-        or state.get("ui_tree_revision") is None
-        or any(state.get(k) != v for k, v in window.items())
-    ):
+    state, images = await _data(call, "get_window_state", request)
+    if state.get("ui_tree_revision") is None or any(state.get(k) != v for k, v in window.items()):
         raise ToolError("Selected window unavailable. Check permissions or reselect it.")
-    return state, result.images
+    return state, images
 
 
-async def capture(driver, window):
-    state, images = await _window_state(driver, window, screenshot=True)
+async def capture(call, window):
+    state, images = await _window_state(call, window, screenshot=True)
     if (
         len(images) != 1
         or not state.get("screenshot_frame_valid")
@@ -192,7 +235,7 @@ async def capture(driver, window):
     )
 
 
-async def perform(driver, window, frame, name, args, check):
+async def perform(call, window, frame, name, args, check):
     """Recheck the target after inference. Never retry a rejected action in the foreground."""
     for prefix in ("", "from_", "to_"):
         if prefix + "x" in args:
@@ -200,7 +243,7 @@ async def perform(driver, window, frame, name, args, check):
             if not (0 <= x < frame.width and 0 <= y < frame.height):
                 raise ToolError("Use coordinates inside the window screenshot.")
 
-    state, _ = await _window_state(driver, window, screenshot=False)
+    state, _ = await _window_state(call, window, screenshot=False)
     button = frame.check_target(window, state, name, args)
     if button:
         args = dict(element_token=button, action="press")
@@ -212,7 +255,7 @@ async def perform(driver, window, frame, name, args, check):
     if name != "hover":
         request["ui_tree_revision"] = frame.revision
     check()
-    result = await driver.call_tool(name, json.dumps(request))
+    result = await call(name, request)
     action = result.action
     if result.is_error or (action and action.effect == ActionEffect.REFUSED):
         raise ToolError(f"Background action refused ({result.error_code or name}). Do not retry.")

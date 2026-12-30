@@ -89,10 +89,6 @@ class DesktopPanelWindow(A.NSPanel):
     def clicked_(self, sender):
         self.panel.clicked(sender.identifier())
 
-    @objc.IBAction
-    def selectWindow_(self, sender):
-        self.panel.select_window(sender.tag())
-
     def controlTextDidBeginEditing_(self, notification):
         # Keyboard navigation and paste can start editing without a mouse click.
         self.panel.pause()
@@ -176,7 +172,6 @@ class Panel:
         # Keep the foreground app focused while Python.app finishes launching.
         self.app.setActivationPolicy_(A.NSApplicationActivationPolicyProhibited)
         self.command = on_command
-        self.target = None
         self.mode = None
         self.expanded = False
         self.hovered = False
@@ -185,7 +180,7 @@ class Panel:
         self._build_window()
         self._build_controls()
         self._build_history()
-        self.update("idle", "OpenInterleave")
+        self.update("idle", "Ready")
 
     def run(self):
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -257,10 +252,7 @@ class Panel:
         root = window.contentView()
         self.bar = bar = subview(root, A.NSView, resize=A.NSViewWidthSizable | A.NSViewMinYMargin)
         self.dot = label(bar, ((13, 49), (10, 14)), "●", 8, TEAL)
-        self.picker = self.button(bar, "window", "Choose window ▾", 26, width=148, tint=TEAL)
-        self.picker.setAutoresizingMask_(A.NSViewMaxXMargin)
-        self.picker.setAlignment_(A.NSTextAlignmentLeft)
-        self.picker.cell().setLineBreakMode_(A.NSLineBreakByTruncatingTail)
+        self.target_label = label(bar, ((26, 47), (148, 18)), "", 12, TEAL, A.NSFontWeightMedium)
         self.header = label(
             bar, ((180, 47), (WIDTH - 280, 18)), "", 12, GRAPHITE, A.NSFontWeightMedium
         )
@@ -284,7 +276,6 @@ class Panel:
                 {A.NSForegroundColorAttributeName: color("626B75")},
             )
         )
-        field.setEnabled_(False)
         field.setIdentifier_("send")
         field.setDelegate_(window)
         field.setTarget_(window)
@@ -376,42 +367,8 @@ class Panel:
         else:
             action, title, symbol = "send", "Send", "arrow.up"
         self.primary.setIdentifier_(action)
-        self.primary.setEnabled_((has_text and self.target is not None) or action != "send")
+        self.primary.setEnabled_(has_text or action != "send")
         set_icon(self.primary, title, symbol)
-
-    def choose_window(self):
-        self.pause()
-        self.windows = native.list_windows()
-        menu = A.NSMenu.alloc().initWithTitle_("Choose window")
-        menu.setAutoenablesItems_(False)
-        for i, (label, window) in enumerate(self.windows):
-            item = menu.addItemWithTitle_action_keyEquivalent_(label, "selectWindow:", "")
-            item.setTag_(i)
-            item.setTarget_(self.window)
-            item.setState_(
-                A.NSControlStateValueOn if window == self.target else A.NSControlStateValueOff
-            )
-        if not self.windows:
-            menu.addItemWithTitle_action_keyEquivalent_(
-                "No windows available", None, ""
-            ).setEnabled_(False)
-        menu.popUpMenuPositioningItem_atLocation_inView_(
-            None, (0, self.picker.bounds().size.height), self.picker
-        )
-
-    def select_window(self, index):
-        label, target = self.windows[index]
-        if target != self.target:
-            # Stop before changing the binding. Never carry a prompt across windows.
-            if self.target is not None:
-                self.command("stop")
-                self.log.setString_("")
-                self.input.setStringValue_("")
-            self.target = target
-            self.input.setEnabled_(True)
-            self.update("idle", "Ready")
-        self.picker.setTitle_(label + " ▾")
-        self.picker.setToolTip_(label)
 
     def resize_history(self, expanded):
         """Keep the top edge and width, restoring the user's last expanded height."""
@@ -464,9 +421,6 @@ class Panel:
             self.command("pause")
 
     def clicked(self, name):
-        if name == "window":
-            self.choose_window()
-            return
         if name == "expand":
             self.layout(not self.expanded)
             return
@@ -476,7 +430,7 @@ class Panel:
         text = ""
         if name == "send":
             text = self.input.stringValue().strip()
-            if not text or self.target is None:
+            if not text:
                 return
             self.input.setStringValue_("")
             self.update_primary()
@@ -493,6 +447,12 @@ class Panel:
             self.command(name, text)
 
     def update(self, kind, text=""):
+        if kind in ("window", "idle"):
+            target = text if kind == "window" else None
+            self.target_label.setStringValue_(target or "OpenInterleave")
+            self.target_label.setToolTip_(target)
+            if kind == "window":
+                return
         if kind in ("new_reasoning", "new_reply", "idle", "ready", "paused", "user"):
             self.live_range = None
             kind = kind.removeprefix("new_")

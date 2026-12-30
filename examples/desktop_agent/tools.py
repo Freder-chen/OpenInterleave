@@ -1,4 +1,4 @@
-"""Window-local input tools. The panel owns the destination and delivery mode."""
+"""Choose a window and send input in the background."""
 
 from __future__ import annotations
 
@@ -20,6 +20,30 @@ class DesktopAction(Tool):
 
     async def call(self, arguments):
         return await self.env.act(self.name, arguments)
+
+
+class ListWindows(DesktopAction):
+    name = "list_windows"
+    description = "List window IDs. Pass an app name to include its window titles."
+    parameters = Tool.params({}, app={"type": "string"})
+
+
+class LaunchApp(DesktopAction):
+    name = "launch_app"
+    description = "Launch an app by name in the background and list its windows."
+    parameters = Tool.params({"name": {"type": "string"}})
+
+    def validate_arguments(self, arguments):
+        super().validate_arguments(arguments)
+        name = arguments["name"].strip()
+        if not name or not name.isprintable() or name.startswith("-") or "/" in name or ":" in name:
+            raise ValueError("Use an application name, without a path or arguments")
+
+
+class SelectWindow(DesktopAction):
+    name = "select_window"
+    description = "Target a listed window ID and get a screenshot without bringing it forward."
+    parameters = Tool.params({"window_id": INTEGER})
 
 
 class Click(DesktopAction):

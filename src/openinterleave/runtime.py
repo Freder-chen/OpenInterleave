@@ -37,8 +37,6 @@ class Runtime:
                     if reply_start is not None:
                         index = next((i for i, e in enumerate(events) if e.role == "user"), 0)
                         events[index] = replace(events[index], interrupted=True)
-                    if self.env.can_generate:
-                        await self.env.before_reply(events)
                     reply_start = None
                     self.reply_text = None
                     await self._add_events(events, extra_body=extra_body)
@@ -155,12 +153,7 @@ class Runtime:
 
                 if reason == "compact":
                     new_trajectory = await self.env.request(
-                        self.compactor.compact(
-                            current,
-                            self.session.unreported_calls,
-                            extra_body=extra_body,
-                            prepare_reply=not events,
-                        )
+                        self.compactor.compact(self.session, extra_body=extra_body)
                     )
                     if new_trajectory is None:
                         return
@@ -199,17 +192,13 @@ class Runtime:
         if ids is None:
             return
 
-        size = current.context_size + len(ids) + len(self.protocol.assistant_header)
+        header_size = len(self.protocol.assistant_header)
+        size = current.context_size + len(ids) + header_size
         if not current.has_output:
             self.compactor.check_prompt_size(size)
         elif self.compactor.due(size):
             current = await self.env.request(
-                self.compactor.compact(
-                    current,
-                    self.session.unreported_calls,
-                    extra_body=extra_body,
-                    prepare_reply=not any(e.images for e in events),
-                )
+                self.compactor.compact(self.session, extra_body=extra_body)
             )
             if current is None:
                 return
@@ -219,9 +208,7 @@ class Runtime:
             )
             if ids is None:
                 return
-            self.compactor.check_prompt_size(
-                current.context_size + len(ids) + len(self.protocol.assistant_header)
-            )
+            self.compactor.check_prompt_size(current.context_size + len(ids) + header_size)
             self.session.trajectories.append(current)
 
         current.token_ids.extend(ids)

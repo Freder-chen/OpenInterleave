@@ -29,7 +29,10 @@ MESSAGES = {
     "user": ("You", TEAL),
     "reasoning": ("Thinking", MUTED),
     "reply": ("Assistant", GRAPHITE),
-    "tool": ("Tool", MUTED),
+    "tool_call": ("Tool Call", TEAL),
+    "tool_response": ("Tool Response", MUTED),
+    "observation": ("Observation", MUTED),
+    "interrupt": ("Interrupt", AMBER),
     "error": ("Error", RED),
 }
 
@@ -136,8 +139,8 @@ def set_icon(button, title, symbol):
 def message_style(kind):
     """Build each label and its aligned paragraph styles once."""
     title, tint = MESSAGES[kind]
-    secondary = kind in ("tool", "reasoning")
-    indent = 56
+    secondary = kind not in ("user", "reply", "error")
+    indent = 88
     style = A.NSMutableParagraphStyle.alloc().init()
     tab = A.NSTextTab.alloc().initWithTextAlignment_location_options_(
         A.NSTextAlignmentLeft, indent, {}

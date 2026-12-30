@@ -73,10 +73,9 @@ class Compactor:
                 f"compact_after_tokens={self.env.compact_after_tokens}"
             )
 
-    async def compact(
-        self, current: Trajectory, calls, *, extra_body, prepare_reply: bool = True
-    ) -> Trajectory:
+    async def compact(self, session: Session, *, extra_body) -> Trajectory:
         """Build a shorter trajectory without changing the original."""
+        current = session.current
         try:
             suffix = await self.protocol.encode(
                 self.backend, current.token_ids, [Event("user", SUMMARY)], []
@@ -104,15 +103,14 @@ class Compactor:
                 raise ContextError("The model returned an empty summary")
 
             # Copy pending calls directly so their IDs and arguments stay exact.
-            if calls:
+            if session.unreported_calls:
                 summary += "\n\nTool calls awaiting results:\n" + "\n".join(
-                    f"- {key} {name} {args}" for key, (name, args) in calls.items()
+                    f"- {key} {name} {args}"
+                    for key, (name, args) in session.unreported_calls.items()
                 )
-            # The handoff starts a new turn unless incoming events supply its observations.
-            handoff = [Event("user", summary)]
-            if prepare_reply and not self.env.input_ready:
-                await self.env.before_reply(handoff)
-            tokens = await self.protocol.encode(self.backend, [], handoff, self.env.schemas)
+            tokens = await self.protocol.encode(
+                self.backend, [], [Event("user", summary)], self.env.schemas
+            )
         except ContextError:
             raise
         except Exception as error:
@@ -125,6 +123,4 @@ class Compactor:
         self.check_prompt_size(size)
         if size >= min(current.context_size, self.backend.max_model_len):
             raise ContextError("The summary did not reduce the context")
-        return Trajectory(
-            token_ids=tokens, images=[url for event in handoff for url in event.images]
-        )
+        return Trajectory(token_ids=tokens)

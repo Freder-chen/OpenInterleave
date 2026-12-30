@@ -1,6 +1,6 @@
 """Scrollable conversation with a separate, always editable prompt."""
 
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 
 from prompt_toolkit import Application
 from prompt_toolkit.filters import Condition
@@ -11,6 +11,8 @@ from prompt_toolkit.widgets import Label, TextArea
 from wcwidth import wrap
 
 from openinterleave import ContextError, Environment, Event, Runtime
+
+from ..cli import event_label, tool_call_labels
 
 MUTED = "fg:ansibrightblack"
 ACCENT = "bold fg:ansicyan"
@@ -48,10 +50,12 @@ class Transcript(UIControl):
         self.reply.clear()
 
     def event(self, event):
+        if event.interrupted:
+            self.append("bold fg:ansiyellow", f"Interrupt · {event_label(event)}")
         if event.role == "observation":
             self.append(MUTED, event.text)
-        elif event.role == "tool":
-            label = f"[{event.call_id}] {event.name} ({event.status})"
+        elif event.role == "tool" and event.status != "running":
+            label = f"Tool Response · {event_label(event)} ({event.status})"
             if event.text and (event.status != "ok" or event.name in ("apply_patch", "shell")):
                 label += f"\n{event.text}"
             self.append("fg:ansired" if event.status == "error" else MUTED, label)
@@ -150,17 +154,21 @@ async def interact(workspace, backend, protocol, tools):
         nonlocal env
         while not app.is_done:
             env = Environment(
-                tools,
-                interactive=True,
-                compact_after_tokens=int(0.7 * backend.max_model_len),
+                tools, interactive=True, compact_after_tokens=int(0.7 * backend.max_model_len)
             )
             runtime = Runtime(backend, protocol, env)
+            shown_calls = 0
             try:
                 env.watch("workspace", workspace.changes())
                 async with aclosing(runtime.stream()) as stream:
                     async for item in stream:
                         if isinstance(item, Event):
                             chat.event(item)
+                        elif runtime.session.call_count > shown_calls:
+                            for label in tool_call_labels(runtime.session, shown_calls):
+                                with suppress(Exception):
+                                    chat.append("fg:ansicyan", f"Tool Call · {label}")
+                            shown_calls = runtime.session.call_count
                         elif runtime.reply_text:
                             chat.preview(*protocol.preview(runtime.reply_text))
                         app.invalidate()

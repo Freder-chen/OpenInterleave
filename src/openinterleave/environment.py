@@ -97,6 +97,8 @@ class Environment:
             raise ValueError("Event position must be an integer at or after the current position")
         heapq.heappush(self._queue, (at, next(self._order), event))
         if at == self.model_tokens:
+            if event.role == "user":
+                self._has_user = True
             self._interrupt()
 
     def _interrupt(self):
@@ -179,16 +181,24 @@ class Environment:
             self.paused = False
             self._wake.set()
 
+    async def wait_until_resumed(self) -> None:
+        """Wait through a pause without consuming queued input."""
+        while self.paused:
+            self._wake.clear()
+            await self._wake.wait()
+        # Keep the wake signal if receive() has input to deliver now.
+        if not self._queue or self._queue[0][0] > self.model_tokens:
+            self._wake.clear()
+
     def advance(self, count: int) -> tuple[int, list[Event]]:
-        """Only cut a chunk when an event is actually delivered."""
-        if self.paused or self.close_reason:
+        """Stop at the first scheduled event in this chunk."""
+        if not self._has_user or self.paused or self.close_reason:
             return 0, []
-        start = self.model_tokens
-        while self._queue and self._queue[0][0] <= start + count:
-            self.model_tokens = self._queue[0][0]
-            if events := self._poll():
-                return self.model_tokens - start, events
-        self.model_tokens = start + count
+        if self._queue and (at := self._queue[0][0]) <= self.model_tokens + count:
+            count = at - self.model_tokens
+            self.model_tokens = at
+            return count, self._poll()
+        self.model_tokens += count
         return count, []
 
     async def receive(self, *, idle=False) -> list[Event] | None:
@@ -196,13 +206,18 @@ class Environment:
         # Give queued updates and completed tools a chance to publish.
         await asyncio.sleep(0)
         while not self.close_reason:
+            if self.paused:
+                await self.wait_until_resumed()
+                continue
             self._wake.clear()
-            if self.paused or self._jobs.publishing:
+            if self._jobs.publishing:
                 await self._wake.wait()
                 continue
-            events = self._poll()
-            if events or (not idle and self.can_generate):
-                return events
+            # Keep early observations queued until the first request arrives.
+            if self._has_user:
+                events = self._poll()
+                if events or (not idle and self.can_generate):
+                    return events
             if self._action_retries > 1 and not self.interactive:
                 await self.close(reason="invalid_action")
                 return []
@@ -214,25 +229,17 @@ class Environment:
             await self._wake.wait()
         return []
 
-    async def before_reply(self, events: list[Event]) -> None:
-        """Prepare for new input or a compacted handoff before encoding it."""
-
     def on_idle(self):
         """Display the final answer before waiting for input or ending the session."""
-
-    @property
-    def input_ready(self) -> bool:
-        return bool(self._queue and self._queue[0][0] <= self.model_tokens)
 
     def _poll(self) -> list[Event]:
         """Drain ready input in token order, preserving arrival order on ties."""
         events = []
-        while self.input_ready:
+        while self._queue and self._queue[0][0] <= self.model_tokens:
             _, _, event = heapq.heappop(self._queue)
             events.append(event)
             self._waiting = False
             if event.role == "user":
-                self._has_user = True
                 self._action_retries = 0
         if self.can_generate:
             self._jobs.announce(events)

@@ -39,19 +39,6 @@ class ToolJobs:
         """A handler finished but its result callback has not run yet."""
         return any(task.done() for task in self.tasks)
 
-    def new_calls(self, calls):
-        """Reuse earlier jobs but preserve repetitions in the same reply."""
-        pending = {
-            (call.event.name, call.event.text): call
-            for task, call in self.tasks.items()
-            if not task.done()
-        }
-        for tool, key in calls:
-            if call := pending.get((tool.name, key)):
-                call.announced = False
-            else:
-                yield tool, key
-
     def announce(self, events: list[Event]):
         """Report running calls when requested, skipping completed jobs."""
         for task, call in self.tasks.items():

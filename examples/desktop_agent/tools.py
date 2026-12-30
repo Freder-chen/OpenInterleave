@@ -1,4 +1,4 @@
-"""Choose a window and send input in the background."""
+"""Select a macOS window and use the system mouse and keyboard."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ class ListWindows(DesktopAction):
 
 class LaunchApp(DesktopAction):
     name = "launch_app"
-    description = "Launch an app by name in the background and list its windows."
+    description = "Open an app by name or bundle ID and select its front window."
     parameters = Tool.params({"name": {"type": "string"}})
 
     def validate_arguments(self, arguments):
@@ -42,7 +42,7 @@ class LaunchApp(DesktopAction):
 
 class SelectWindow(DesktopAction):
     name = "select_window"
-    description = "Target a listed window ID and get a screenshot without bringing it forward."
+    description = "Bring a listed window to the front and get its screenshot."
     parameters = Tool.params({"window_id": INTEGER})
 
 
@@ -51,8 +51,8 @@ class Click(DesktopAction):
     description = "Click a screenshot pixel. Defaults to one left click."
     parameters = Tool.params(
         POINT,
-        button={"type": "string", "enum": ["left", "right"]},
-        count={**INTEGER, "enum": [1, 2]},
+        button={"type": "string", "enum": ["left", "right", "middle"]},
+        count={**INTEGER, "enum": [1, 2, 3]},
     )
 
 
@@ -73,13 +73,8 @@ class Scroll(DesktopAction):
     description = "Scroll at a screenshot pixel by 1 to 50 wheel notches."
     parameters = Tool.params(
         {**POINT, "direction": {"type": "string", "enum": ["up", "down", "left", "right"]}},
-        amount=INTEGER,
+        amount={**INTEGER, "exclusiveMinimum": 0, "maximum": 50},
     )
-
-    def validate_arguments(self, arguments):
-        super().validate_arguments(arguments)
-        if not 1 <= arguments.get("amount", 3) <= 50:
-            raise ValueError("Expected 1 to 50 wheel notches")
 
 
 class TypeText(DesktopAction):
@@ -99,5 +94,8 @@ class TypeText(DesktopAction):
 class PressKey(DesktopAction):
     name = "press_key"
     description = "Press a navigation or editing key in the selected window."
-    keys = "return escape tab space delete up down left right home end pageup pagedown cmd+a cmd+z"
+    keys = (
+        "return escape tab shift+tab space delete up down left right home end pageup pagedown "
+        "cmd+a cmd+z cmd+shift+z cmd+l cmd+f cmd+g cmd+shift+g cmd+left cmd+right cmd+up cmd+down"
+    )
     parameters = Tool.params({"key": {"type": "string", "enum": keys.split()}})

@@ -310,19 +310,19 @@ class Environment:
                 raise ValueError(f"Unknown tool {name!r}. Available tools: {', '.join(self.tools)}")
             try:
                 tool.validate_arguments(arguments)
-                key = json.dumps(arguments, sort_keys=True, ensure_ascii=False)
+                payload = json.dumps(arguments, sort_keys=True, ensure_ascii=False)
             except (TypeError, ValueError) as error:
                 raise ValueError(f"{name}: {error}") from error
-            validated.append((tool, key))
+            validated.append((tool, payload))
 
-        for tool, key in self._jobs.new_calls(validated):
+        for tool, payload in validated:
             session.call_count += 1
             if isinstance(tool, Wait):
                 self._waiting = True
                 continue
             call_id = f"call_{session.call_count}"
-            event = Event("tool", key, call_id, tool.name, "running")
-            session.unreported_calls[call_id] = tool.name, key
+            event = Event("tool", payload, call_id, tool.name, "running")
+            session.unreported_calls[call_id] = tool.name, payload
             self._jobs.start(event, tool)
         self._action_retries = 0
 

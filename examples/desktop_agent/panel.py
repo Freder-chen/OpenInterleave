@@ -453,7 +453,7 @@ class Panel:
             self.target_label.setToolTip_(target)
             if kind == "window":
                 return
-        if kind in ("new_reasoning", "new_reply", "idle", "ready", "paused", "user"):
+        if kind in ("new_reasoning", "new_reply", "idle", "ready", "user"):
             self.live_range = None
             kind = kind.removeprefix("new_")
         if kind in MESSAGES:

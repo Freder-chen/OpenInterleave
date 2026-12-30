@@ -3,7 +3,7 @@
 import asyncio
 from functools import partial
 
-from openinterleave import Environment, Event, ToolError, Wait
+from openinterleave import Environment, ToolError, Wait
 
 from . import native, tools
 
@@ -21,6 +21,7 @@ class DesktopEnvironment(Environment):
                 tools.ListWindows(self),
                 tools.LaunchApp(self),
                 tools.SelectWindow(self),
+                tools.Screenshot(self),
                 tools.Click(self),
                 tools.Hover(self),
                 tools.Drag(self),
@@ -64,36 +65,12 @@ class DesktopEnvironment(Environment):
         super().submit(calls, session)
 
     def on_idle(self):
-        self.frame = None
         self.agent.update(self, "ready")
 
     async def before_reply(self, events):
-        # Deliver corrections immediately. The action result will trigger a fresh capture.
-        window = self.window
-        if not window or self._input.locked():
-            return
-        if not any(
-            e.role == "user"
-            or e.interrupted
-            or (e.role == "tool" and e.status != "running" and e.name != "list_windows")
-            for e in events
-        ):
-            return
-        self.frame = None
-        try:
-            frame = await self.request(native.capture(window))
-            if self.close_reason or self.window is not window:
-                return
-            if not frame:
-                self.window = None
-                self.agent.update(self, "window")
-                raise ToolError("Window unavailable. Use list_windows.")
-        except ToolError as error:
-            events.append(Event("observation", str(error), name="window", status="error"))
-            return
-        self.frame = frame
-        size = f"Window #{window['window_id']}: {frame.width} x {frame.height} pixels."
-        events.append(Event("observation", size, name="window", images=(frame.image,)))
+        # A new request or compacted handoff needs its own view of the window.
+        if any(event.role == "user" for event in events):
+            self.frame = None
 
     async def act(self, name, args):
         if name == "list_windows":
@@ -122,10 +99,23 @@ class DesktopEnvironment(Environment):
                 self.agent.update(self, "window", label)
                 return f"Selected {label}"
 
+            if not self.window:
+                raise ToolError("Select a window first.")
+            if name == "screenshot":
+                self.frame = None
+                frame = await native.capture(self.window)
+                check()
+                if not frame:
+                    self.window = None
+                    self.agent.update(self, "window")
+                    raise ToolError("Window unavailable. Use list_windows.")
+                self.frame = frame
+                size = f"Window #{self.window['window_id']}: {frame.width} x {frame.height} pixels."
+                self.observe("window", size, images=(frame.image,))
+                return "Screenshot attached."
+
             if not self.frame:
-                raise ToolError("Select a window or wait for its latest screenshot.")
+                raise ToolError("Call screenshot() before acting.")
             frame, self.frame = self.frame, None
             await native.perform(self.window, frame, name, args, check)
-            # Let the app process the input before sampling its window.
-            await asyncio.sleep(0.12)
             return f"Sent {name} to window #{self.window['window_id']}."

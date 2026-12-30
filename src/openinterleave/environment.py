@@ -74,8 +74,6 @@ class Environment:
         self._waiting = False
         self.paused = False
         self._queue: list[tuple[int, int, Event]] = []
-        self._observations: dict[str, Event] = {}
-        self._last_observed: dict[str, tuple[str, str, int]] = {}
         self._tasks: dict[asyncio.Task, Literal["required", "optional", "cancelled"]] = {}
         self._has_user = False
         self._order = count()
@@ -97,9 +95,6 @@ class Environment:
         at = self.model_tokens if event.scheduled_at is None else event.scheduled_at
         if type(at) is not int or at < self.model_tokens:
             raise ValueError("Event position must be an integer at or after the current position")
-        if event.role == "observation" and event.name and at == self.model_tokens:
-            self._observations[event.name] = event
-            return
         heapq.heappush(self._queue, (at, next(self._order), event))
         if at == self.model_tokens:
             self._interrupt()
@@ -120,7 +115,7 @@ class Environment:
         self.emit(Event("user", text, scheduled_at=at))
 
     def observe(self, source: str, text: str, *, images: tuple[str, ...] = ()):
-        """Keep the latest snapshot for the next user message or tool result."""
+        """Deliver a snapshot just like a user message or tool result."""
         self.emit(Event("observation", text, name=source, images=images))
 
     def watch(self, source: str, snapshots: AsyncIterable[str]) -> asyncio.Task:
@@ -220,7 +215,7 @@ class Environment:
         return []
 
     async def before_reply(self, events: list[Event]) -> None:
-        """Append any observations that must be sampled just before generation."""
+        """Prepare for new input or a compacted handoff before encoding it."""
 
     def on_idle(self):
         """Display the final answer before waiting for input or ending the session."""
@@ -234,30 +229,13 @@ class Environment:
         events = []
         while self.input_ready:
             _, _, event = heapq.heappop(self._queue)
-            if event.role == "observation" and event.name:
-                self._observations[event.name] = event
-                continue
             events.append(event)
             self._waiting = False
             if event.role == "user":
                 self._has_user = True
                 self._action_retries = 0
-        if not self.can_generate:
-            return events
-        has_input = bool(events)
-        self._jobs.announce(events)
-        # Only explicitly scheduled snapshots can interrupt a reply on their own.
-        if not self._has_user or not self._observations:
-            return events
-        for name, event in tuple(self._observations.items()):
-            if not has_input and event.scheduled_at != self.model_tokens:
-                continue
-            del self._observations[name]
-            # Compare content without keeping image payloads in the cache.
-            key = (event.status, event.text, hash(tuple(event.images)))
-            if self._last_observed.get(name) != key:
-                self._last_observed[name] = key
-                events.append(event)
+        if self.can_generate:
+            self._jobs.announce(events)
         return events
 
     @property
@@ -315,15 +293,17 @@ class Environment:
                 raise ValueError(f"{name}: {error}") from error
             validated.append((tool, payload))
 
+        wait = False
         for tool, payload in validated:
             session.call_count += 1
             if isinstance(tool, Wait):
-                self._waiting = True
+                wait = True
                 continue
             call_id = f"call_{session.call_count}"
             event = Event("tool", payload, call_id, tool.name, "running")
             session.unreported_calls[call_id] = tool.name, payload
             self._jobs.start(event, tool)
+        self._waiting = wait and self.tools_running
         self._action_retries = 0
 
     def _publish(self, event):
@@ -335,8 +315,6 @@ class Environment:
         if not self.close_reason:
             self.close_reason = reason or "closed"
             self._queue.clear()
-            self._observations.clear()
-            self._last_observed.clear()
             self.paused = False
             self._jobs.cancel()
             self._interrupt()

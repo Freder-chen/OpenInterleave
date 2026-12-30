@@ -4,9 +4,7 @@ OpenInterleave is a Python runtime for agents that accept new input while genera
 
 ## Design
 
-User messages and tool results interrupt generation. Runtime keeps the accepted token IDs, appends each new event and resumes.
-
-Tools run concurrently while the model continues generating. Register `Wait()` to let the model call `wait()` for the next result or user message.
+User messages, tool results and observations can interrupt generation. The runtime keeps the accepted token IDs, appends the new input and resumes. Tools continue running in parallel.
 
 ![A user interrupts generation while a tool keeps running.](assets/architecture.svg)
 

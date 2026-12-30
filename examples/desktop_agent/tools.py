@@ -42,8 +42,13 @@ class LaunchApp(DesktopAction):
 
 class SelectWindow(DesktopAction):
     name = "select_window"
-    description = "Bring a listed window to the front and get its screenshot."
+    description = "Bring a listed window to the front."
     parameters = Tool.params({"window_id": INTEGER})
+
+
+class Screenshot(DesktopAction):
+    name = "screenshot"
+    description = "Capture the selected window and return a fresh image with its pixel dimensions."
 
 
 class Click(DesktopAction):

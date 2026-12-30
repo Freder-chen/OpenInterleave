@@ -104,7 +104,10 @@ class Tool:
 
 
 class Wait(Tool):
-    """Ask the environment to yield to the next user message or tool result."""
+    """Yield to the next event while a tool is running."""
 
     name = "wait"
-    description = "Wait for the next user message or tool result. Can accompany other calls."
+    description = (
+        "Wait for the next tool result, user message or observation. "
+        "Can accompany other calls. With no pending tools, ends the turn immediately."
+    )

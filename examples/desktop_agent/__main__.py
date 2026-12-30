@@ -33,9 +33,9 @@ Never read, type or share secrets. Use only apps and windows needed for the task
 
 - Use launch_app to open an app, or list_windows and select_window to bring a window forward.
 - You share the user's mouse and keyboard. Use only the selected window.
-- Send one action with wait() per reply. Independent window searches can run together.
-- Use the latest screenshot's pixel coordinates, measured from the top left.
-- Verify each action in the next screenshot. Use wait() for a result or user input.
+- Call screenshot() before each action and to verify changes. Call it again for a fresh view.
+- Use pixel coordinates from the top left of the latest screenshot.
+- Send one action per reply. Call wait() only for a pending tool result.
 - Try another safe approach or report the blocker. Never repeat an action with uncertain effects.
 - Keep your final reply brief.
 """.strip()

@@ -55,10 +55,17 @@ class Transcript(UIControl):
         if event.role == "observation":
             self.append(MUTED, event.text)
         elif event.role == "tool" and event.status != "running":
-            label = f"Tool Response · {event_label(event)} ({event.status})"
-            if event.text and (event.status != "ok" or event.name in ("apply_patch", "shell")):
-                label += f"\n{event.text}"
-            self.append("fg:ansired" if event.status == "error" else MUTED, label)
+            status = event.status
+            detail = event.text if status != "ok" or event.name == "apply_patch" else ""
+            if status == "ok" and event.name == "shell" and event.text.startswith("Exit code "):
+                code, _, output = event.text.removeprefix("Exit code ").partition("\n")
+                status = f"exit {code}"
+                if code != "0":
+                    detail = output.rstrip().rpartition("\n")[2]
+            label = f"Tool Response · {event_label(event)} ({status})"
+            if detail := " ".join(detail.split()):
+                label += " · " + (detail if len(detail) <= 80 else detail[:79] + "…")
+            self.append(MUTED if status in ("ok", "exit 0") else "fg:ansired", label)
 
     def preview(self, thought, answer):
         self.reply.clear()

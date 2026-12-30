@@ -3,11 +3,9 @@
 import asyncio
 from functools import partial
 
-from openinterleave import Environment, Event, ToolError, Wait
+from openinterleave import Environment, ToolError, Wait
 
 from . import native, tools
-
-SCREENSHOT_INTERVAL = 512
 
 
 class DesktopEnvironment(Environment):
@@ -15,7 +13,6 @@ class DesktopEnvironment(Environment):
         self.agent = agent
         self.cancelled = cancelled
         self._input = asyncio.Lock()
-        self._screenshot_due = False
         self.window = None
         self.accepted = 0
         self.frame = None
@@ -44,11 +41,17 @@ class DesktopEnvironment(Environment):
             self.user(text)
         self.resume()
 
-    def acknowledge(self):
-        if self.accepted < self.agent.sent:
-            self.accepted += 1
-            self.frame = None
-            self._screenshot_due = False
+    def _poll(self):
+        # The panel can request a pause before the worker handles its queued command.
+        if self.agent.paused:
+            self.pause()
+            return []
+        events = super()._poll()
+        for event in events:
+            if event.role == "user":
+                self.accepted = min(self.accepted + 1, self.agent.sent)
+                self.frame = None
+        return events
 
     @property
     def active(self):
@@ -62,52 +65,20 @@ class DesktopEnvironment(Environment):
             raise ToolError("The task changed. Check the latest request.")
 
     def can_dispatch(self, events):
-        return not self.agent.paused and self.active and super().can_dispatch(events)
-
-    def advance(self, count):
-        if not self.window:
-            return super().advance(count)
-        # A streamed chunk can cross the next screenshot boundary.
-        remaining = SCREENSHOT_INTERVAL - self.model_tokens % SCREENSHOT_INTERVAL
-        accepted, events = super().advance(min(count, remaining))
-        if accepted == remaining:
-            self._screenshot_due = True
-        return accepted, events
-
-    async def after_tokens(self):
-        if not self._screenshot_due:
-            return
-        await self.wait_until_resumed()
-        if not self.can_generate:
-            return
-        self._screenshot_due = False
-        if not self.active or not self.window:
-            return
-        try:
-            await self.request(self.act("screenshot", {}), optional=True)
-        except Exception as error:
-            if self.active:
-                message = str(error) if isinstance(error, ToolError) else "Screenshot failed."
-                self.emit(Event("observation", message, name="window", status="error"))
+        return self.active and super().can_dispatch(events)
 
     def submit(self, calls, session):
         actions = [name for name, _ in calls if name not in ("list_windows", Wait.name)]
         if len(actions) > 1:
             raise ValueError("Only list_windows and wait can accompany an action.")
-        screenshot_pending = any(
-            name == "screenshot" for name, _ in session.unreported_calls.values()
-        )
         if actions and actions[0] in ("click", "hover", "drag", "scroll", "type_text", "press_key"):
             # A queued capture may replace the frame before the action runs.
-            if screenshot_pending:
+            if any(name == "screenshot" for name, _ in session.unreported_calls.values()):
                 raise ToolError("Wait for the pending screenshot before acting.")
             images = session.current.images
             if not self.frame or not images or images[-1] != self.frame.image:
                 raise ToolError("Call screenshot() and inspect the result before acting.")
         super().submit(calls, session)
-        # A finished answer or an explicit screenshot needs no extra frame.
-        if not calls or not self.tools_running or screenshot_pending or "screenshot" in actions:
-            self._screenshot_due = False
 
     def on_idle(self):
         self.agent.update(self, "ready")

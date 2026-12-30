@@ -9,14 +9,13 @@ from openinterleave.protocol import PROTOCOLS, create_protocol
 def tool_call_labels(session, shown):
     # The stream yields after submission, before results are consumed. Only wait has no job.
     for number in range(shown + 1, session.call_count + 1):
-        call_id = f"call_{number}"
-        name, args = session.unreported_calls.get(call_id, (Wait.name, "{}"))
-        yield f"{call_id} · {name}" + ("()" if args == "{}" else "")
+        name, args = session.unreported_calls.get(f"call_{number}", (Wait.name, "{}"))
+        yield f"{number} · {name}" + ("()" if args == "{}" else "")
 
 
 def event_label(event):
     if event.role == "tool":
-        return f"{event.call_id} · {event.name}"
+        return f"{event.call_id.removeprefix('call_')} · {event.name}"
     if event.role == "observation":
         return f"{event.name} observation"
     return "User"

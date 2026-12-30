@@ -1,6 +1,6 @@
 # Desktop agent
 
-**The agent brings windows forward and uses your mouse and keyboard without confirmation.** It sends screenshots of the selected window to your [vLLM vision server](../../README.md#quick-start) on request and every 512 generated tokens.
+**The agent brings windows forward and uses your mouse and keyboard without confirmation.** It captures the selected window on demand and sends the images to your [vLLM vision server](../../README.md#quick-start).
 
 ```bash
 # From the repository root

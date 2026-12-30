@@ -109,7 +109,7 @@ class Environment:
                 self._cancel(task)
 
     def _cancel(self, task):
-        if task in self._tasks and self._tasks[task] != "cancelled":
+        if self._tasks[task] != "cancelled":
             self._tasks[task] = "cancelled"
             task.cancel()
 
@@ -143,18 +143,16 @@ class Environment:
                     message = f"Source stopped ({type(exc).__name__})"
                     self.emit(Event("observation", message, name=source, status="error"))
 
-        return self._start(consume(), name=f"watch:{source}")
-
-    def _start(self, work, *, name=None, optional=False):
-        task = asyncio.create_task(work, name=name)
-        self._tasks[task] = "optional" if optional else "required"
+        task = asyncio.create_task(consume(), name=f"watch:{source}")
+        self._tasks[task] = "required"
         task.add_done_callback(self._tasks.pop)
         return task
 
     async def request(self, work, *, optional=False):
         """Discard interrupted stream reads. Finish encoding and compaction unless closed."""
-        task = self._start(work, optional=optional)
-        if self.close_reason or (optional and not self.can_generate):
+        task = asyncio.create_task(work)
+        self._tasks[task] = "optional" if optional else "required"
+        if self.close_reason or (optional and not self._can_generate):
             self._cancel(task)
         try:
             # A cancelled child is distinct from a cancelled stream consumer.
@@ -163,7 +161,9 @@ class Environment:
             self._cancel(task)
             await asyncio.gather(task, return_exceptions=True)
             raise
-        if self.close_reason or (optional and not self.can_generate):
+        finally:
+            state = self._tasks.pop(task)
+        if self.close_reason or state == "cancelled":
             if not task.cancelled():
                 task.exception()  # Consume failures from a superseded request.
             return None
@@ -181,15 +181,6 @@ class Environment:
             self.paused = False
             self._wake.set()
 
-    async def wait_until_resumed(self) -> None:
-        """Wait through a pause without consuming queued input."""
-        while self.paused:
-            self._wake.clear()
-            await self._wake.wait()
-        # Keep the wake signal if receive() has input to deliver now.
-        if not self._queue or self._queue[0][0] > self.model_tokens:
-            self._wake.clear()
-
     def advance(self, count: int) -> tuple[int, list[Event]]:
         """Stop at the first scheduled event in this chunk."""
         if not self._has_user or self.paused or self.close_reason:
@@ -206,26 +197,23 @@ class Environment:
         # Give queued updates and completed tools a chance to publish.
         await asyncio.sleep(0)
         while not self.close_reason:
-            if self.paused:
-                await self.wait_until_resumed()
-                continue
             self._wake.clear()
-            if self._jobs.publishing:
+            if self.paused or self._jobs.publishing:
                 await self._wake.wait()
                 continue
             # Keep early observations queued until the first request arrives.
             if self._has_user:
                 events = self._poll()
-                if events or (not idle and self.can_generate):
+                if events or (not idle and self._can_generate):
                     return events
             if self._action_retries > 1 and not self.interactive:
                 await self.close(reason="invalid_action")
                 return []
-            if not self.tools_running:
+            if not self.tools_running and not self.paused:
                 if self._has_user:
                     self.on_idle()
                 if not self.interactive and not self._wake.is_set():
-                    return None
+                    return None if idle else []
             await self._wake.wait()
         return []
 
@@ -241,16 +229,16 @@ class Environment:
             self._waiting = False
             if event.role == "user":
                 self._action_retries = 0
-        if self.can_generate:
+        if self._can_generate:
             self._jobs.announce(events)
         return events
 
     @property
-    def can_generate(self) -> bool:
+    def _can_generate(self) -> bool:
         return (
             not self.close_reason
             and not self.paused
-            and not self._wake.is_set()
+            and (not self._queue or self._queue[0][0] > self.model_tokens)
             and not self._waiting
             and self._action_retries <= 1
         )

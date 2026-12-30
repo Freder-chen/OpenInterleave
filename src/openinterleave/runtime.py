@@ -31,7 +31,7 @@ class Runtime:
             events = await self.env.receive(idle=True)
             while events is not None and not self.env.close_reason:
                 if self.env.paused or (not events and reply_start is not None):
-                    events.extend(await self.env.receive() or ())
+                    events.extend(await self.env.receive())
                 # Commit the whole batch before exposing any of its events.
                 if events:
                     if reply_start is not None:
@@ -44,7 +44,7 @@ class Runtime:
                         if self.env.close_reason:
                             return
                         yield event
-                    events = await self.env.receive() or []
+                    events = await self.env.receive()
                     if events or self.env.close_reason:
                         continue
 
@@ -115,12 +115,12 @@ class Runtime:
                         and self.protocol.is_stop(current.token_ids)
                     ):
                         self.reply_text = None
-                    elif resumed and self.env.can_dispatch(events):
+                    elif resumed and not events:
                         # Parse the complete reply from its accepted tokens.
                         self.reply_text = await self.env.request(
                             self.backend.detokenize(current.token_ids[reply_start:])
                         )
-                    events.extend(await self.env.receive() or ())
+                    events.extend(await self.env.receive())
                     dispatch = self.env.can_dispatch(events)
                     if not dispatch:
                         self.reply_text = None
@@ -143,7 +143,7 @@ class Runtime:
                         except ValueError as error:
                             self.reply_text = None
                             events.append(self.env.invalid_action(error))
-                    if dispatch or not events:
+                    if dispatch:
                         reply_start = None
                 elif reason != "compact":
                     self.reply_text = None
@@ -161,16 +161,12 @@ class Runtime:
                     self.reply_text = None
 
                     # Keep the old reply boundary until queued interruptions are marked.
-                    events.extend(await self.env.receive() or ())
+                    events.extend(await self.env.receive())
                     if not events:
                         reply_start = None
-                elif events:
-                    continue
-                elif reason == "stop":
-                    events = await self.env.receive(idle=True)
-                else:
-                    events = await self.env.receive()
-                    if not events:
+                elif not events:
+                    events = await self.env.receive(idle=reason == "stop")
+                    if reason != "stop" and not events:
                         self.finish_reason = reason
                         return
             self.finish_reason = "stop"

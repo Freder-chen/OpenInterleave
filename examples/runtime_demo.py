@@ -3,18 +3,17 @@
 import asyncio
 import json
 
-from openinterleave import Environment, Event, Runtime, Tool, Trajectory, Wait
+from openinterleave import Environment, Event, Runtime, Tool, Wait
 from openinterleave.backend import VLLMBackend
-from openinterleave.protocol import Qwen3p8Protocol
+from openinterleave.protocol import create_protocol
 
 
 class SearchFlights(Tool):
     name = "search_flights"
     description = "List today's sample flights from Beijing to Shanghai."
-    read_only = True
 
     async def call(self, arguments):
-        # This sample data stands in for a slow, read-only service.
+        # Simulate a slow search.
         await asyncio.sleep(1)
         return json.dumps(
             [
@@ -27,18 +26,19 @@ class SearchFlights(Tool):
 
 async def main():
     env = Environment(tools=[SearchFlights(), Wait()])
-    trajectory = Trajectory()
     env.user(
         "Use search_flights once to find today's flights from Beijing to Shanghai. "
         "If you need the search result to continue, call wait()."
     )
     update = "Only afternoon departures under CNY 1000. Give just the matching flight number."
 
-    async with VLLMBackend(model="Qwen3.8-27B", base_url="http://localhost:8000/v1") as backend:
-        runtime = Runtime(backend, Qwen3p8Protocol())
+    async with VLLMBackend(
+        model="DeepSeek-V4.1-Flash-1214", base_url="http://localhost:8000"
+    ) as backend:
+        runtime = Runtime(backend, create_protocol("deepseek-v4.1"), env)
         timer = None
         try:
-            async for item in runtime.stream(env, trajectory):
+            async for item in runtime.stream():
                 if isinstance(item, Event):
                     label = (
                         f"{item.call_id} {item.name} ({item.status})" if item.call_id else "User"
@@ -51,7 +51,7 @@ async def main():
             if timer:
                 timer.cancel()
 
-        _, answer = runtime.protocol.split_reply(trajectory.reply_text or "")
+        _, answer = runtime.protocol.split_reply(runtime.reply_text or "")
         print("Assistant >", answer)
 
 

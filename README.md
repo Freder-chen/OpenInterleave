@@ -4,11 +4,11 @@ OpenInterleave is a Python runtime for agents that accept new input while genera
 
 ## Design
 
-Runtime streams token IDs and text from vLLM. User messages and tool results interrupt generation. The model protocol renders each new event locally. Runtime appends its tokens to the accepted history and resumes.
+User messages and tool results interrupt generation. Runtime keeps the accepted token IDs, appends each new event and resumes.
 
-Tools run concurrently. Environment delivers results as they arrive and reports which calls are still running. Later replies reuse identical in-flight calls.
+Tools run concurrently while the model continues generating. Register `Wait()` to let the model call `wait()` for the next result or user message.
 
-![A user interrupts generation while a background read continues.](assets/architecture.svg)
+![A user interrupts generation while a tool keeps running.](assets/architecture.svg)
 
 ## Installation
 
@@ -20,36 +20,41 @@ pip install -e '.[example]'  # Runtime and all examples
 
 ## Quick start
 
-Serve `DeepSeek-V4.1-Flash-1214` with [vLLM](https://github.com/vllm-project/vllm).
+Start [vLLM 0.32.0+](https://docs.vllm.ai/en/v0.32.0/serving/online_serving/token_in_token_out/) with `--enable-scale-out` to expose `/inference/v1/generate`. Keep the server tokenizer enabled.
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  --served-model-name DeepSeek-V4.1-Flash-1214 --tensor-parallel-size 8 \
+  --tokenizer-mode deepseek_v41 --enable-scale-out
+```
 
 ```python
 import asyncio
 
-from openinterleave import Environment, Event, Runtime, Trajectory
+from openinterleave import Environment, Event, Runtime
 from openinterleave.backend import VLLMBackend
 from openinterleave.protocol import create_protocol
 
 
 async def main():
     env = Environment()
-    trajectory = Trajectory()
-
     env.user("Plan a detailed seven-day trip to Japan.")
     env.user("Change of plan. Just name the capital of that country.", at=8)
 
     async with VLLMBackend(
         model="DeepSeek-V4.1-Flash-1214",
-        base_url="http://localhost:8000/v1",
+        base_url="http://localhost:8000",
         api_key="EMPTY",
     ) as backend:
-        runtime = Runtime(backend, create_protocol("deepseek-v4.1", effort="low"))
-        async for item in runtime.stream(env, trajectory):
+        protocol = create_protocol("deepseek-v4.1", effort="low")
+        runtime = Runtime(backend, protocol, env)
+        async for item in runtime.stream():
             if isinstance(item, Event):
                 if item.interrupted:
                     print(f"Interrupted after {env.model_tokens} tokens")
                 print("User >", item.text)
 
-        _, answer = runtime.protocol.split_reply(trajectory.reply_text or "")
+        _, answer = protocol.split_reply(runtime.reply_text or "")
         print("Assistant >", answer)
 
 

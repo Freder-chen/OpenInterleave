@@ -4,7 +4,7 @@
   <desc id="desc">Environment queues user messages, observations and tool results.
     Runtime listens for events while streaming from vLLM and submits complete
     tool calls to Environment. In this example, a user correction interrupts generation.
-    The read-only tool continues running and returns its result before the final reply.</desc>
+    The tool continues running and returns its result before the final reply.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
     .source, .step { font-size: 17px; }
@@ -72,7 +72,7 @@
     <text class="label" x="816" y="132">IDs + text</text>
   </g>
 
-  <!-- One possible ordering with a read-only tool -->
+  <!-- One possible ordering with a background tool -->
   <text class="title" x="24" y="204">Example trajectory</text>
   <path class="line" d="M232 198 H1056"/>
   <g text-anchor="middle">
@@ -87,7 +87,7 @@
   <path class="wire" d="M24 264 H1055 M1047 258 L1055 264 L1047 270"/>
   <path class="wire" stroke-dasharray="4 5" d="M236 264 V290 Q236 300 246 300 H410
     M670 300 H834 Q844 300 844 290 V264"/>
-  <text class="label" x="540" y="305" text-anchor="middle">Read-only tool runs in parallel</text>
+  <text class="label" x="540" y="305" text-anchor="middle">Tool runs in parallel</text>
   <g class="point">
     <circle cx="84" cy="264" r="4.5"/>
     <circle cx="236" cy="264" r="4.5"/>

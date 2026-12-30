@@ -10,7 +10,7 @@ from prompt_toolkit.mouse_events import MouseEventType
 from prompt_toolkit.widgets import Label, TextArea
 from wcwidth import wrap
 
-from openinterleave import CompactionError, ContextTooLongError, Environment, Event, Trajectory
+from openinterleave import ContextError, Environment, Event, Runtime
 
 MUTED = "fg:ansibrightblack"
 ACCENT = "bold fg:ansicyan"
@@ -52,7 +52,7 @@ class Transcript(UIControl):
             self.append(MUTED, event.text)
         elif event.role == "tool":
             label = f"[{event.call_id}] {event.name} ({event.status})"
-            if event.status not in ("ok", "running") or event.name in ("apply_patch", "shell"):
+            if event.text and (event.status != "ok" or event.name in ("apply_patch", "shell")):
                 label += f"\n{event.text}"
             self.append("fg:ansired" if event.status == "error" else MUTED, label)
 
@@ -93,7 +93,7 @@ class Transcript(UIControl):
             return NotImplemented
 
 
-async def interact(workspace, runtime, tools):
+async def interact(workspace, backend, protocol, tools):
     env = None
     chat = Transcript()
     prompt = TextArea(
@@ -108,7 +108,7 @@ async def interact(workspace, runtime, tools):
             event.app.exit()
             return
         if text:
-            if env is None or env.finish_reason is not None:
+            if env is None or env.close_reason is not None:
                 return
             env.user(text)
             chat.append(ACCENT, f"\n› {text}")
@@ -152,26 +152,26 @@ async def interact(workspace, runtime, tools):
             env = Environment(
                 tools,
                 interactive=True,
-                compact_after_tokens=int(0.7 * runtime.backend.max_model_len),
+                compact_after_tokens=int(0.7 * backend.max_model_len),
             )
-            trajectory = Trajectory()
+            runtime = Runtime(backend, protocol, env)
             try:
                 env.watch("workspace", workspace.changes())
-                async with aclosing(runtime.stream(env, trajectory)) as stream:
+                async with aclosing(runtime.stream()) as stream:
                     async for item in stream:
                         if isinstance(item, Event):
                             chat.event(item)
-                        elif trajectory.reply_text:
-                            chat.preview(*runtime.protocol.preview(trajectory.reply_text))
+                        elif runtime.reply_text:
+                            chat.preview(*protocol.preview(runtime.reply_text))
                         app.invalidate()
-            except (CompactionError, ContextTooLongError) as error:
+            except ContextError as error:
                 message = str(error)
             except Exception as error:
                 app.exit(exception=error)
                 return
             else:
-                if trajectory.finish_reason != "length":
-                    app.exit(result=trajectory.finish_reason)
+                if runtime.finish_reason != "length":
+                    app.exit(result=runtime.finish_reason)
                     return
                 message = "Generation reached the token limit"
             chat.append("fg:ansired", f"{message}. Send a new request to start over.")

@@ -5,7 +5,6 @@ from functools import cache
 
 import AppKit as A
 import objc
-import Quartz as CG
 from PyObjCTools.AppHelper import callAfter, callLater
 
 from . import native
@@ -35,25 +34,6 @@ MESSAGES = {
 }
 
 
-def agent_event(event):
-    if event.type() in (
-        A.NSEventTypeKeyDown,
-        A.NSEventTypeKeyUp,
-        A.NSEventTypeLeftMouseDown,
-        A.NSEventTypeLeftMouseUp,
-        A.NSEventTypeRightMouseDown,
-        A.NSEventTypeRightMouseUp,
-        A.NSEventTypeLeftMouseDragged,
-        A.NSEventTypeScrollWheel,
-    ):
-        cg = event.CGEvent()
-        if cg:
-            return (
-                CG.CGEventGetIntegerValueField(cg, CG.kCGEventSourceUserData) == native.SOURCE_TAG
-            )
-    return False
-
-
 class DesktopPanelWindow(A.NSPanel):
     def canBecomeKeyWindow(self):
         return True
@@ -70,8 +50,6 @@ class DesktopPanelWindow(A.NSPanel):
         self.panel.update_background()
 
     def sendEvent_(self, event):
-        if agent_event(event):
-            return
         if event.type() == A.NSEventTypeLeftMouseDown:
             view = self.contentView().hitTest_(event.locationInWindow())
             while view and not isinstance(view, A.NSButton):
@@ -92,8 +70,6 @@ class DesktopPanelWindow(A.NSPanel):
         objc.super(DesktopPanelWindow, self).sendEvent_(event)
 
     def performKeyEquivalent_(self, event):
-        if agent_event(event):
-            return True
         # A terminal-launched app has no Edit menu to dispatch these shortcuts.
         editor = self.panel.input.currentEditor()
         if editor and event.modifierFlags() & A.NSEventModifierFlagCommand:
@@ -112,6 +88,10 @@ class DesktopPanelWindow(A.NSPanel):
     @objc.IBAction
     def clicked_(self, sender):
         self.panel.clicked(sender.identifier())
+
+    @objc.IBAction
+    def selectWindow_(self, sender):
+        self.panel.select_window(sender.tag())
 
     def controlTextDidBeginEditing_(self, notification):
         # Keyboard navigation and paste can start editing without a mouse click.
@@ -196,6 +176,7 @@ class Panel:
         # Keep the foreground app focused while Python.app finishes launching.
         self.app.setActivationPolicy_(A.NSApplicationActivationPolicyProhibited)
         self.command = on_command
+        self.target = None
         self.mode = None
         self.expanded = False
         self.hovered = False
@@ -276,8 +257,12 @@ class Panel:
         root = window.contentView()
         self.bar = bar = subview(root, A.NSView, resize=A.NSViewWidthSizable | A.NSViewMinYMargin)
         self.dot = label(bar, ((13, 49), (10, 14)), "●", 8, TEAL)
+        self.picker = self.button(bar, "window", "Choose window ▾", 26, width=148, tint=TEAL)
+        self.picker.setAutoresizingMask_(A.NSViewMaxXMargin)
+        self.picker.setAlignment_(A.NSTextAlignmentLeft)
+        self.picker.cell().setLineBreakMode_(A.NSLineBreakByTruncatingTail)
         self.header = label(
-            bar, ((26, 47), (WIDTH - 126, 18)), "", 12, GRAPHITE, A.NSFontWeightMedium
+            bar, ((180, 47), (WIDTH - 280, 18)), "", 12, GRAPHITE, A.NSFontWeightMedium
         )
         self.header.setAutoresizingMask_(A.NSViewWidthSizable)
         self.toggle = self.button(bar, "expand", "Show chat", WIDTH - 94, "chevron.down")
@@ -299,6 +284,7 @@ class Panel:
                 {A.NSForegroundColorAttributeName: color("626B75")},
             )
         )
+        field.setEnabled_(False)
         field.setIdentifier_("send")
         field.setDelegate_(window)
         field.setTarget_(window)
@@ -369,9 +355,7 @@ class Panel:
         if missing and not previous and self.mode == "status":
             self.command("stop", "Task stopped because permissions changed.")
         if self.mode == "idle":
-            self.update(
-                "idle", "View only · Check permissions" if missing else "OpenInterleave · Ready"
-            )
+            self.update("idle", "Check permissions" if missing else "Ready")
 
     def update_background(self):
         # Only the backdrop fades. Keep the text readable and the panel nonactivating.
@@ -392,27 +376,42 @@ class Panel:
         else:
             action, title, symbol = "send", "Send", "arrow.up"
         self.primary.setIdentifier_(action)
-        self.primary.setEnabled_(has_text or action != "send")
+        self.primary.setEnabled_((has_text and self.target is not None) or action != "send")
         set_icon(self.primary, title, symbol)
 
-    def avoid(self, rect):
-        """Move away from a Quartz target, which uses a downward-positive Y axis."""
-        x, y, w, h = rect
-        top = A.NSMaxY(A.NSScreen.screens()[0].frame())
-        target = A.NSInsetRect(((x, top - y - h), (w, h)), -10, -10)
-        frame = self.window.frame()
-        if not A.NSIntersectsRect(frame, target):
-            return True
-        visible = self.window.screen().visibleFrame()
-        for y in (A.NSMaxY(visible) - frame.size.height - 10, A.NSMinY(visible) + 10):
-            for x in (A.NSMinX(visible) + 10, A.NSMaxX(visible) - frame.size.width - 10):
-                candidate = ((x, y), frame.size)
-                if A.NSContainsRect(visible, candidate) and not A.NSIntersectsRect(
-                    candidate, target
-                ):
-                    self.window.setFrameOrigin_((x, y))
-                    return True
-        return False
+    def choose_window(self):
+        self.pause()
+        self.windows = native.list_windows()
+        menu = A.NSMenu.alloc().initWithTitle_("Choose window")
+        menu.setAutoenablesItems_(False)
+        for i, (label, window) in enumerate(self.windows):
+            item = menu.addItemWithTitle_action_keyEquivalent_(label, "selectWindow:", "")
+            item.setTag_(i)
+            item.setTarget_(self.window)
+            item.setState_(
+                A.NSControlStateValueOn if window == self.target else A.NSControlStateValueOff
+            )
+        if not self.windows:
+            menu.addItemWithTitle_action_keyEquivalent_(
+                "No windows available", None, ""
+            ).setEnabled_(False)
+        menu.popUpMenuPositioningItem_atLocation_inView_(
+            None, (0, self.picker.bounds().size.height), self.picker
+        )
+
+    def select_window(self, index):
+        label, target = self.windows[index]
+        if target != self.target:
+            # Stop before changing the binding. Never carry a prompt across windows.
+            if self.target is not None:
+                self.command("stop")
+                self.log.setString_("")
+                self.input.setStringValue_("")
+            self.target = target
+            self.input.setEnabled_(True)
+            self.update("idle", "Ready")
+        self.picker.setTitle_(label + " ▾")
+        self.picker.setToolTip_(label)
 
     def resize_history(self, expanded):
         """Keep the top edge and width, restoring the user's last expanded height."""
@@ -448,7 +447,7 @@ class Panel:
         active = self.mode in ("status", "paused", "ready")
         self.stop.setHidden_(not active)
         toggle_x = width - (94 if active else 65)
-        self.header.setFrameSize_((toggle_x - 32, 18))
+        self.header.setFrameSize_((toggle_x - 186, 18))
         self.toggle.setFrameOrigin_((toggle_x, CONTROLS_Y))
         self.stop.setContentTintColor_(RED if self.mode == "status" else MUTED)
         set_icon(
@@ -465,6 +464,9 @@ class Panel:
             self.command("pause")
 
     def clicked(self, name):
+        if name == "window":
+            self.choose_window()
+            return
         if name == "expand":
             self.layout(not self.expanded)
             return
@@ -474,11 +476,11 @@ class Panel:
         text = ""
         if name == "send":
             text = self.input.stringValue().strip()
-            if not text:
+            if not text or self.target is None:
                 return
             self.input.setStringValue_("")
             self.update_primary()
-        # Return keyboard ownership to the target app without activating our own app.
+        # Give keyboard focus back to the user's app after editing a message.
         if self.window.isKeyWindow():
             self.window.makeFirstResponder_(None)
             self.window.orderOut_(None)

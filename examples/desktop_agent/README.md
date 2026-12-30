@@ -1,15 +1,13 @@
 # Desktop agent
 
-Requires macOS 14+ and a trusted [vLLM 0.32.0+ server](../../README.md#quick-start) with vision support.
-
-**The agent can control your mouse and keyboard without confirmation and send screenshots of all displays to the server.**
+**The agent can control the selected window in the background without confirmation.** It requires macOS 14+ and a [vLLM vision server](../../README.md#quick-start) you trust with screenshots.
 
 ```bash
-# From the repository root
+# On the Mac, from the repository root
 pip install -e '.[example]'
 python -m examples.desktop_agent \
   --model DeepSeek-V4.1-Flash-1214 --protocol deepseek-v4.1 \
-  --base-url http://localhost:8000/v1 --api-key EMPTY
+  --base-url http://localhost:8000 --api-key EMPTY
 ```
 
-The panel lists missing permissions. Set `OPENINTERLEAVE_WATCH_SCREEN=1` to monitor local screen changes during a task.
+If prompted, grant access under **Permissions**. Click **Choose window** and send a task.

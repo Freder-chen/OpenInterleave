@@ -18,7 +18,7 @@ example = [
     "wcwidth>=0.3,<1",
     "pyobjc-framework-Quartz>=11; sys_platform == 'darwin'",
     "pyobjc-framework-ApplicationServices>=11; sys_platform == 'darwin'",
-    "pyobjc-framework-ScreenCaptureKit>=11; sys_platform == 'darwin'",
+    "cua-driver==0.87.0; sys_platform == 'darwin'",
 ]
 
 [tool.setuptools]

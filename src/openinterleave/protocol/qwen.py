@@ -8,10 +8,9 @@ import re
 
 from jinja2 import Template
 
-from .base import ModelProtocol, event_text, parse_blocks, preview_reply, templates
+from .base import ModelProtocol, parse_blocks, parse_json, preview_reply, templates
 
 _TOOL_TAG = re.compile(r"</?tool_call\b")
-_CONTROL_TAG = re.compile(r"<(?:\||/?(?:think|tool_call|tool_response|function)\b)")
 _JSON_CALL = re.compile(r"\s*<tool_call>(.*?)</tool_call>\s*", re.DOTALL)
 _FUNCTION = re.compile(
     r"<tool_call>\s*<function=([^>\s<]+)>\s*(.*?)</function>\s*</tool_call>\s*", re.DOTALL
@@ -26,20 +25,13 @@ def _escape(text):
     )
 
 
-def _unique_object(pairs):
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ValueError("Duplicate field in JSON tool call")
-    return obj
-
-
 def _json_calls(text, *, tools):
     if not _TOOL_TAG.search(text):
         return []
     calls = []
     error = "Unexpected text outside JSON tool calls"
     for (body,) in parse_blocks(_JSON_CALL, text, error):
-        match json.loads(body, object_pairs_hook=_unique_object):
+        match parse_json(body):
             case {"name": str(name), "arguments": dict(arguments)} if name:
                 calls.append((name, arguments))
             case _:
@@ -57,7 +49,7 @@ def _argument(raw: str, kind):
     if kind == "null" and value == "None":
         return None
     try:
-        return json.loads(value)
+        return parse_json(value)
     except json.JSONDecodeError:
         return value
 
@@ -84,79 +76,59 @@ def _nested_calls(text, *, tools):
 class _QwenProtocol(ModelProtocol):
     """Shared Qwen turn boundaries, reasoning and tool handling."""
 
-    system_template: Template
+    chat_template: Template
+    escape = staticmethod(_escape)
+    image_marker = "<|vision_start|><|image_pad|><|vision_end|>"
     effort: str | None = None
-    _trim = True
-    _requires_user = True
     _calls = staticmethod(_nested_calls)
 
-    def __init__(self, *, system: str = "", thinking: bool = True):
+    def __init__(self, *, system: str = "", thinking: bool = True, effort: str | int | None = None):
+        if effort is not None:
+            raise ValueError(f"{type(self).__name__} does not support reasoning effort")
         self.system = system
         self.thinking = thinking
         self._lock = asyncio.Lock()
         self.assistant_header: list[int] = []
         self.stop_ids: set[int] = set()
         self._turn_end: list[int] = []
-        self._call_start = None
 
-    async def _init_tokens(self, backend, tools):
-        """Resolve special tokens once per model, even when sessions start concurrently."""
+    async def _init_tokens(self, backend):
+        """Resolve the model's special tokens once, including for concurrent sessions."""
         async with self._lock:
-            if not self.assistant_header:
-                [eos] = await backend.tokenize("<|endoftext|>")
-                [end] = await backend.tokenize("<|im_end|>")
-                self.stop_ids = {eos, end}
-                self._turn_end = await backend.tokenize("<|im_end|>\n")
-                header = "<|im_start|>assistant\n<think>\n"
-                if not self.thinking:
-                    header += "\n</think>\n\n"
-                self.assistant_header = await backend.tokenize(header)
-            if tools and self._call_start is None:
-                if self.thinking:
-                    [self._think_end] = await backend.tokenize("</think>")
-                [self._call_end] = await backend.tokenize("</tool_call>")
-                [self._call_start] = await backend.tokenize("<tool_call>")
+            if self.assistant_header:
+                return
+            ids = await backend.tokenize("<|endoftext|></think><tool_call></tool_call><|im_end|>\n")
+            eos, self._think_end, self._call_start, self._call_end, end, newline = ids
+            self.stop_ids = {eos, end}
+            self._turn_end = [end, newline]
+            header = self.render([], continuation=True, add_generation_prompt=True)
+            self.assistant_header = await backend.tokenize(header)
 
-    def _separator(self, history):
+    def input_prefix(self, history):
         if not history or history[-len(self._turn_end) :] == self._turn_end:
             return []
         if history[-1] in self.stop_ids:
             return self._turn_end[1:]
         return self._turn_end
 
+    def render(self, messages, *, tools=(), **options) -> str:
+        """Render a history or an incremental batch using the same model template."""
+        return self.chat_template.render(
+            messages=messages,
+            system=_escape(self.system),
+            tools=tools,
+            enable_thinking=self.thinking,
+            reasoning_effort=self.effort,
+            **options,
+        )
+
     async def encode(self, backend, history, events, tools) -> list[int]:
-        parts = []
-        if not history:
-            if self._requires_user and not any(event.role == "user" for event in events):
-                raise ValueError("No user query found in messages.")
-            parts.append(
-                self.system_template.render(
-                    system=_escape(self.system), tools=tools, effort=self.effort
-                )
-            )
+        messages = [self.message(event) for event in events]
+        text = self.render(messages, tools=tools, continuation=bool(history), stream_input=True)
+        await self._init_tokens(backend)
+        return self.input_prefix(history) + await backend.tokenize(text)
 
-        for i, event in enumerate(events):
-            text = _escape(event_text(event))
-            if self._trim:
-                text = text.strip()
-            if event.role == "user":
-                parts.append(f"<|im_start|>user\n{text}<|im_end|>\n")
-                continue
-
-            # Consecutive tool results and observations share a single user turn.
-            if i == 0 or events[i - 1].role == "user":
-                parts.append("<|im_start|>user")
-            parts.append(f"\n<tool_response>\n{text}\n</tool_response>")
-            if i + 1 == len(events) or events[i + 1].role == "user":
-                parts.append("<|im_end|>\n")
-
-        await self._init_tokens(backend, tools)
-        return self._separator(history) + await backend.tokenize("".join(parts))
-
-    def start_reply(self, history):
-        return self._separator(history) + self.assistant_header
-
-    def split_reply(self, text: str, *, plain_text: bool = False) -> tuple[str, str | None]:
+    def split_reply(self, text: str) -> tuple[str, str | None]:
         """Return None for the answer while the reasoning block is incomplete."""
         text = text.rstrip().removesuffix("<|im_end|>").removesuffix("<|endoftext|>").strip()
         reasoning = ""
@@ -164,30 +136,13 @@ class _QwenProtocol(ModelProtocol):
             reasoning, closed, text = text.partition("</think>")
             if not closed:
                 return reasoning.strip(), None
-        elif plain_text:
-            text = re.sub(r"^<think>\s*</think>\s*", "", text)
-        if plain_text and _CONTROL_TAG.search(text):
-            raise ValueError("Expected a plain text reply")
         return reasoning.strip(), text.strip()
 
     def preview(self, text: str) -> tuple[str, str | None]:
         return preview_reply(self.split_reply(text), "<tool_call>", "<|im_end|>", "<|endoftext|>")
 
-    def has_tool_call(self, token_ids, start):
-        # A stream can be interrupted after a tool block but before the turn ends.
-        if self._call_start is None:
-            return False
-        try:
-            if self.thinking:
-                start = token_ids.index(self._think_end, start) + 1
-            start = token_ids.index(self._call_start, start)
-            token_ids.index(self._call_end, start + 1)
-            return True
-        except ValueError:
-            return False
-
     def calls(
-        self, text: str, *, tools: list[dict], token_ids: list[int]
+        self, text: str, *, tools: list[dict], token_ids: list[int], start: int = 0
     ) -> list[tuple[str, dict]]:
         _, visible = self.split_reply(text)
         if visible is None:
@@ -197,10 +152,11 @@ class _QwenProtocol(ModelProtocol):
             return calls
 
         # Only special tokens can trigger tools, not a literal tag in the response.
-        if self._call_start is None:
+        if not tools:
             raise ValueError("No tools were provided for this prompt")
         if self.thinking:
-            token_ids = token_ids[token_ids.index(self._think_end) + 1 :]
+            start = token_ids.index(self._think_end, start) + 1
+        token_ids = token_ids[start:]
         markers = (self._call_start, self._call_end)
         if any(token_ids.count(marker) != len(calls) for marker in markers):
             raise ValueError("Expected special tokens around each tool call")
@@ -210,26 +166,26 @@ class _QwenProtocol(ModelProtocol):
 class Qwen3Protocol(_QwenProtocol):
     """Qwen3 uses JSON tool calls."""
 
-    system_template = templates.get_template("qwen3.jinja")
-    _trim = False
-    _requires_user = False
+    image_marker = None
+    chat_template = templates.get_template("qwen3.jinja")
     _calls = staticmethod(_json_calls)
 
 
 class Qwen3p5Protocol(_QwenProtocol):
-    system_template = templates.get_template("qwen3p5_3p6.jinja")
-    _requires_user = False
+    chat_template = templates.overlay().get_template("qwen3_vl.jinja", globals={"version": 35})
 
 
 class Qwen3p6Protocol(_QwenProtocol):
-    system_template = templates.get_template("qwen3p5_3p6.jinja")
+    chat_template = templates.overlay().get_template("qwen3_vl.jinja", globals={"version": 36})
 
 
 class Qwen3p8Protocol(_QwenProtocol):
-    system_template = templates.get_template("qwen3p8.jinja")
+    chat_template = templates.overlay().get_template("qwen3_vl.jinja", globals={"version": 38})
 
-    def __init__(self, *, system: str = "", thinking: bool = True, effort: str = "xhigh"):
-        if effort not in ("low", "medium", "xhigh"):
+    def __init__(self, *, system: str = "", thinking: bool = True, effort: str | int | None = None):
+        if not thinking and effort is not None:
+            raise ValueError("Effort requires thinking to be enabled")
+        if effort not in (None, "low", "medium", "xhigh"):
             raise ValueError("Qwen3.8 effort must be low, medium or xhigh")
         super().__init__(system=system, thinking=thinking)
-        self.effort = effort if thinking else None
+        self.effort = (effort or "xhigh") if thinking else None

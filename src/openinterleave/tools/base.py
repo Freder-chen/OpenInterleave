@@ -37,16 +37,15 @@ class ToolError(ValueError):
 
 
 class Tool:
-    """Declare a function schema and implement call(). Only pure reads survive updates."""
+    """Declare a function schema and implement call()."""
 
     name: str = ""
     description: str = ""
     parameters: dict = {"type": "object", "properties": {}, "additionalProperties": False}
-    read_only: bool = False
     handler: Callable[..., Awaitable[object]] | None = None
     _function: dict | None = None
 
-    def __init__(self, function=None, handler=None, *, read_only=None):
+    def __init__(self, function=None, handler=None):
         # A standalone async function can also be registered without a subclass.
         if function is not None:
             self._function = function
@@ -55,8 +54,6 @@ class Tool:
             self.parameters = function.get("parameters", self.parameters)
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("Expected a tool name")
-        if read_only is not None:
-            self.read_only = read_only
         if handler is None:
             return
         self.handler = handler
@@ -110,5 +107,4 @@ class Wait(Tool):
     """Ask the environment to yield to the next user message or tool result."""
 
     name = "wait"
-    description = "Wait for the next user message or tool result if you need it to continue."
-    read_only = True
+    description = "Wait for the next user message or tool result. Can accompany other calls."

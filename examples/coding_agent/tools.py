@@ -21,7 +21,6 @@ class ReadFile(Tool):
     name = "read_file"
     description = "Read up to 120 lines of a worktree file. Line numbers start at 1."
     parameters = Tool.params({"path": STRING}, start={"type": "integer"})
-    read_only = True
 
     async def call(self, arguments):
         page, version = await asyncio.to_thread(self.workspace.read, **arguments)
@@ -35,7 +34,6 @@ class Search(Tool):
     name = "search"
     description = "Search for literal text or omit query to list files. Filter paths by substring."
     parameters = Tool.params({}, query=STRING, path=STRING)
-    read_only = True
 
     async def call(self, arguments):
         return await asyncio.to_thread(self.workspace.search, **arguments)

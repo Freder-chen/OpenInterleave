@@ -26,6 +26,7 @@ class Runtime:
         self, *, extra_body: dict | None = None
     ) -> AsyncGenerator[Event | list[int], None]:
         """Yield input events and accepted tokens. Consume once per runtime."""
+        current = self.session.current
         reply_start = None
         try:
             events = await self.env.receive(idle=True)
@@ -34,12 +35,13 @@ class Runtime:
                     events.extend(await self.env.receive())
                 # Commit the whole batch before exposing any of its events.
                 if events:
-                    if reply_start is not None:
+                    # A request superseded before its first token has no output to interrupt.
+                    if reply_start is not None and len(current.token_ids) > reply_start:
                         index = next((i for i, e in enumerate(events) if e.role == "user"), 0)
                         events[index] = replace(events[index], interrupted=True)
                     reply_start = None
                     self.reply_text = None
-                    await self._add_events(events, extra_body=extra_body)
+                    await self.env.request(self._add_events(events, extra_body=extra_body))
                     for event in events:
                         if self.env.close_reason:
                             return
@@ -61,10 +63,8 @@ class Runtime:
                         return
                     current.token_ids.extend(self.protocol.assistant_header)
                     reply_start = len(current.token_ids)
-                    self.reply_text = ""
                 resumed = len(current.token_ids) > reply_start
-                if resumed:
-                    self.reply_text = None
+                self.reply_text = None if resumed else ""
 
                 # Stream until new input, a stop, or the compaction threshold.
                 stream = self.backend.generate_tokens(
@@ -135,7 +135,8 @@ class Runtime:
                                     start=reply_start,
                                 )
                             if self.env.needs_correction and not calls:
-                                if not self.protocol.split_reply(self.reply_text or "")[1]:
+                                _, answer = self.protocol.split_reply(self.reply_text or "")
+                                if not answer:
                                     raise ValueError("The revised reply was empty")
                             self.env.submit(calls, self.session)
                             if calls:
@@ -182,27 +183,22 @@ class Runtime:
     async def _add_events(self, events, *, extra_body):
         """Compact at most once before committing a batch of events."""
         current = self.session.current
-        ids = await self.env.request(
-            self.protocol.encode(self.backend, current.token_ids, events, self.env.schemas)
-        )
-        if ids is None:
+        ids = await self.protocol.encode(self.backend, current.token_ids, events, self.env.schemas)
+        if self.env.close_reason:
             return
-
         header_size = len(self.protocol.assistant_header)
         size = current.context_size + len(ids) + header_size
         if not current.has_output:
             self.compactor.check_prompt_size(size)
         elif self.compactor.due(size):
-            current = await self.env.request(
-                self.compactor.compact(self.session, extra_body=extra_body)
-            )
-            if current is None:
+            current = await self.compactor.compact(self.session, extra_body=extra_body)
+            if self.env.close_reason:
                 return
             # The summary changes the boundary before the first event.
-            ids = await self.env.request(
-                self.protocol.encode(self.backend, current.token_ids, events, self.env.schemas)
+            ids = await self.protocol.encode(
+                self.backend, current.token_ids, events, self.env.schemas
             )
-            if ids is None:
+            if self.env.close_reason:
                 return
             self.compactor.check_prompt_size(current.context_size + len(ids) + header_size)
             self.session.trajectories.append(current)

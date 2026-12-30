@@ -8,7 +8,7 @@ import asyncio
 import json
 import re
 
-from .base import ModelProtocol, parse_blocks, parse_json, preview_reply, templates
+from .base import ModelProtocol, parse_blocks, parse_json, templates
 
 _EFFORT = {"low": 50, "high": 75, "xhigh": 75, "max": 100}
 # V4.1 uses fullwidth bars and a space between DSML and the tag name.
@@ -43,6 +43,8 @@ class DeepSeekV4p1Protocol(ModelProtocol):
     """Group text and tool results in one user turn until the assistant starts."""
 
     system_template = templates.get_template("deepseek_v4p1.jinja")
+    tool_tag = "<｜DSML｜"
+    end_tags = (_EOS,)
     image_marker = "\n\n<｜deepseek_image｜>"
     escape = staticmethod(_escape)
 
@@ -110,18 +112,6 @@ class DeepSeekV4p1Protocol(ModelProtocol):
             if token == self.assistant:
                 break
         return [self.eos, self.user]
-
-    def split_reply(self, text: str) -> tuple[str, str | None]:
-        text = text.rstrip().removesuffix(_EOS).strip()
-        reasoning = ""
-        if self.thinking:
-            reasoning, closed, text = text.partition("</think>")
-            if not closed:
-                return reasoning.strip(), None
-        return reasoning.strip(), text.strip()
-
-    def preview(self, text: str) -> tuple[str, str | None]:
-        return preview_reply(self.split_reply(text), "<｜DSML｜", _EOS)
 
     def calls(
         self, text: str, *, tools: list[dict], token_ids: list[int], start: int = 0

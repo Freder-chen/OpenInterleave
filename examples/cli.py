@@ -21,7 +21,7 @@ def event_label(event):
     return "User"
 
 
-def parse_args(parser, system):
+def parse_args(parser: argparse.ArgumentParser, system: str):
     parser.add_argument("--model", required=True, help="Model name served by vLLM")
     parser.add_argument("--protocol", required=True, choices=PROTOCOLS)
     parser.add_argument("--base-url", required=True, help="vLLM base URL")
@@ -31,9 +31,8 @@ def parse_args(parser, system):
     args = parser.parse_args()
 
     try:
-        protocol = create_protocol(
+        return args, create_protocol(
             args.protocol, system=system, thinking=args.thinking, effort=args.effort
         )
     except ValueError as error:
         parser.error(str(error))
-    return args, protocol

@@ -9,7 +9,7 @@ from collections.abc import AsyncIterable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from itertools import count
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, overload
 
 from .tools import ToolJobs, Wait
 
@@ -26,14 +26,16 @@ class Event:
     status: Literal["running", "ok", "timeout", "cancelled", "error"] = "ok"
     scheduled_at: int | None = None
     interrupted: bool = False
-    # Image URLs or data URLs, in the order described by the observation.
+    # Image URLs or data URLs in prompt order.
     images: tuple[str, ...] = field(default=(), repr=False)
 
     def __post_init__(self):
         if not isinstance(self.text, str):
             raise TypeError("Expected event text")
-        if self.images and self.role != "observation":
-            raise ValueError("Only observations can attach images")
+        if self.images and not (
+            self.role == "observation" or (self.role == "tool" and self.status == "ok")
+        ):
+            raise ValueError("Only observations and successful tool results can attach images")
         if self.status not in ("ok", "timeout", "cancelled", "error") and not (
             self.role == "tool" and self.status == "running"
         ):
@@ -155,7 +157,7 @@ class Environment:
         if self.close_reason or (optional and not self._can_generate):
             self._cancel(task)
         try:
-            # A cancelled child is distinct from a cancelled stream consumer.
+            # A second cancellation must not interrupt the first one's cleanup.
             await asyncio.wait((task,))
         except asyncio.CancelledError:
             self._cancel(task)
@@ -163,11 +165,10 @@ class Environment:
             raise
         finally:
             state = self._tasks.pop(task)
-        if self.close_reason or state == "cancelled":
-            if not task.cancelled():
-                task.exception()  # Consume failures from a superseded request.
-            return None
-        return task.result()
+        if not self.close_reason and state != "cancelled":
+            return task.result()
+        if not task.cancelled():
+            task.exception()  # Consume failures from a superseded request.
 
     def pause(self):
         """Pause generation and queue results from running tools."""
@@ -192,13 +193,19 @@ class Environment:
         self.model_tokens += count
         return count, []
 
+    @overload
+    async def receive(self, *, idle: Literal[False] = False) -> list[Event]: ...
+
+    @overload
+    async def receive(self, *, idle: bool) -> list[Event] | None: ...
+
     async def receive(self, *, idle=False) -> list[Event] | None:
         """Return ready input, or None when an idle one-shot session is done."""
         # Give queued updates and completed tools a chance to publish.
         await asyncio.sleep(0)
         while not self.close_reason:
             self._wake.clear()
-            if self.paused or self._jobs.publishing:
+            if self.paused:
                 await self._wake.wait()
                 continue
             # Keep early observations queued until the first request arrives.
@@ -209,7 +216,7 @@ class Environment:
             if self._action_retries > 1 and not self.interactive:
                 await self.close(reason="invalid_action")
                 return []
-            if not self.tools_running and not self.paused:
+            if not self.tools_running:
                 if self._has_user:
                     self.on_idle()
                 if not self.interactive and not self._wake.is_set():

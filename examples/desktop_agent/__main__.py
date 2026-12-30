@@ -33,6 +33,7 @@ Use only the apps you need. You share the user's mouse and keyboard.
 
 Act only in the selected window, one desktop action per reply.
 Call screenshot() before each mouse or keyboard action. Measure pixels from the top left.
+User updates leave submitted tools running. Use their results to adjust your next step.
 Use wait() only for pending tool results.
 Verify changes with a fresh screenshot. Retry only if the action clearly had no effect.
 Report the result or explain what blocked you.
@@ -68,12 +69,11 @@ class DesktopAgent:
         self.protocol = protocol
         # A fresh cancellation flag identifies each conversation, even during model lookup.
         self.current: Flag | None = None
-        self.sent = 0
-        self.paused = False
         self.env = None
+        self.pending = []
         self.displayed = {}
         self.loop = asyncio.new_event_loop()
-        self.commands = asyncio.Queue()
+        self.sessions = asyncio.Queue()
         self.thread = Thread(target=self._worker, name="desktop-agent", daemon=True)
 
     def start(self, panel):
@@ -82,34 +82,48 @@ class DesktopAgent:
 
     def command(self, command, text=""):
         """Called on the main thread. Only Stop and Quit end the session."""
-        if command == "send" and not text.strip():
-            return
-        if command == "resume" and (not self.paused or self.current is None):
-            return
-        if command in ("send", "resume"):
+        if command == "send":
+            if not text.strip():
+                return
             if self.current is None:
                 self.current = Flag()
-                self.sent = 0
-            if command == "send":
-                self.sent += 1
-                self.panel.update("user", text)
-            self.paused = False
-            self.panel.update("status", "Thinking...")
-        elif command == "pause":
-            if self.current is None or self.paused:
+        elif command in ("pause", "resume"):
+            if self.current is None:
                 return
-            self.paused = True
-            self.panel.update("paused", "Generation paused. Tools keep running.")
         elif command in ("stop", "quit"):
             if self.current:
                 self.current.set()
             self.current = None
-            self.paused = False
             if command == "stop":
                 self.panel.update("idle", text or "Task stopped")
         else:
             return
-        self.loop.call_soon_threadsafe(self.commands.put_nowait, (command, self.current, text))
+        self.loop.call_soon_threadsafe(self.dispatch, command, self.current, text)
+
+    def dispatch(self, command, cancelled, text):
+        """Apply commands on the worker. Only session changes need asynchronous cleanup."""
+        if cancelled is None:
+            self.env = None
+            self.pending = []
+            self.sessions.put_nowait((command, None))
+            return
+        if cancelled.is_set():
+            return
+        if self.env is None:
+            if not self.pending:
+                self.sessions.put_nowait(("start", cancelled))
+            self.pending.append((command, text))
+        else:
+            if self.env.close_reason:
+                return
+            self.env.accept(command, text)
+
+        if command == "pause":
+            self.update(cancelled, "paused", "Generation paused. Tools keep running.")
+        else:
+            if command == "send":
+                self.update(cancelled, "user", text)
+            self.update(cancelled, "status", "Thinking...")
 
     def stop(self, cancelled, reason):
         cancelled.set()
@@ -122,37 +136,34 @@ class DesktopAgent:
         callAfter(halt)
 
     def on_event(self, env: DesktopEnvironment, event: Event):
-        self.displayed.clear()
+        self.displayed = {}
         if event.interrupted:
-            self.update(env, "interrupt", event_label(event))
-        if event.role == "observation":
-            if not event.images:
-                self.update(env, "observation", f"{event.name} · {event.text}")
+            self.update(env.cancelled, "interrupt", event_label(event))
+        if event.role == "observation" and not event.images:
+            self.update(env.cancelled, "observation", f"{event.name} · {event.text}")
         elif event.role == "tool" and event.status != "running":
             label = f"{event_label(event)} ({event.status})"
-            self.update(env, "tool_response", f"{label} · {event.text}" if event.text else label)
+            self.update(
+                env.cancelled, "tool_response", f"{label} · {event.text}" if event.text else label
+            )
             if not env.tools_running:
-                self.update(env, "status", "Thinking...")
+                self.update(env.cancelled, "status", "Thinking...")
 
-    def update(self, env: DesktopEnvironment, kind: str, text: str | None = None):
-        env.check()
-        revision = env.accepted
-        if kind in ("reasoning", "reply"):
-            if not text or self.displayed.get(kind) == text:
-                return
-            new = kind not in self.displayed
-            self.displayed[kind] = text
-            if new:
-                kind = f"new_{kind}"
-        elif kind == "ready":
-            text = self.displayed.get("reply", "Ready")
+    def update(self, cancelled: Flag, kind: str, text: str | None = None):
+        # A queued update belongs to the reply that produced it.
+        displayed = self.displayed
 
         def deliver():
-            if env is not self.env or env.cancelled.is_set():
+            if cancelled.is_set():
                 return
-            if kind in ("tool_call", "tool_response", "observation", "interrupt", "window") or (
-                revision == self.sent and not self.paused
-            ):
+            if kind in ("reasoning", "reply"):
+                if displayed.get(kind) == text:
+                    return
+                self.panel.update(kind if kind in displayed else f"new_{kind}", text)
+                displayed[kind] = text
+            elif kind == "ready":
+                self.panel.update(kind, displayed.get("reply", "Ready"))
+            else:
                 self.panel.update(kind, text)
 
         callAfter(deliver)
@@ -167,27 +178,16 @@ class DesktopAgent:
 
     async def serve(self):
         running = None
-        pending = []
         while True:
-            command, cancelled, text = await self.commands.get()
-            if command in ("stop", "quit"):
-                if running:
-                    running.cancel()
-                    await asyncio.gather(running, return_exceptions=True)
-                    running = None
-                self.env = None
-                pending.clear()
-                if command == "quit":
-                    return
-            elif cancelled.is_set():
-                continue
-            elif self.env is not None:
-                if self.env.close_reason is None:
-                    self.env.accept(command, text)
-            else:
-                pending.append((command, text))
-                if running is None:
-                    running = asyncio.create_task(self.run(cancelled, pending))
+            command, cancelled = await self.sessions.get()
+            if running:
+                running.cancel()
+                await asyncio.gather(running, return_exceptions=True)
+                running = None
+            if command == "quit":
+                return
+            if command == "start" and not cancelled.is_set():
+                running = asyncio.create_task(self.run(cancelled, self.pending))
 
     async def run(self, cancelled, pending):
         try:
@@ -212,12 +212,14 @@ class DesktopAgent:
                             elif runtime.session.call_count > shown_calls:
                                 for label in tool_call_labels(runtime.session, shown_calls):
                                     with suppress(Exception):
-                                        self.update(env, "tool_call", label)
+                                        self.update(cancelled, "tool_call", label)
                                 shown_calls = runtime.session.call_count
-                            elif not self.paused and env.active and runtime.reply_text:
+                            elif runtime.reply_text:
                                 thought, answer = self.protocol.preview(runtime.reply_text)
-                                self.update(env, "reasoning", thought)
-                                self.update(env, "reply", answer)
+                                if thought:
+                                    self.update(cancelled, "reasoning", thought)
+                                if answer:
+                                    self.update(cancelled, "reply", answer)
             if runtime.finish_reason == "length":
                 self.stop(cancelled, "Token limit reached. Send a shorter request to start over.")
             elif not cancelled.is_set():

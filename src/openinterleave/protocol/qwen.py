@@ -8,7 +8,7 @@ import re
 
 from jinja2 import Template
 
-from .base import ModelProtocol, parse_blocks, parse_json, preview_reply, templates
+from .base import ModelProtocol, parse_blocks, parse_json, templates
 
 _TOOL_TAG = re.compile(r"</?tool_call\b")
 _JSON_CALL = re.compile(r"\s*<tool_call>(.*?)</tool_call>\s*", re.DOTALL)
@@ -78,6 +78,8 @@ class _QwenProtocol(ModelProtocol):
 
     chat_template: Template
     escape = staticmethod(_escape)
+    tool_tag = "<tool_call>"
+    end_tags = ("<|im_end|>", "<|endoftext|>")
     image_marker = "<|vision_start|><|image_pad|><|vision_end|>"
     effort: str | None = None
     _calls = staticmethod(_nested_calls)
@@ -127,19 +129,6 @@ class _QwenProtocol(ModelProtocol):
         text = self.render(messages, tools=tools, continuation=bool(history), stream_input=True)
         await self._init_tokens(backend)
         return self.input_prefix(history) + await backend.tokenize(text)
-
-    def split_reply(self, text: str) -> tuple[str, str | None]:
-        """Return None for the answer while the reasoning block is incomplete."""
-        text = text.rstrip().removesuffix("<|im_end|>").removesuffix("<|endoftext|>").strip()
-        reasoning = ""
-        if self.thinking:
-            reasoning, closed, text = text.partition("</think>")
-            if not closed:
-                return reasoning.strip(), None
-        return reasoning.strip(), text.strip()
-
-    def preview(self, text: str) -> tuple[str, str | None]:
-        return preview_reply(self.split_reply(text), "<tool_call>", "<|im_end|>", "<|endoftext|>")
 
     def calls(
         self, text: str, *, tools: list[dict], token_ids: list[int], start: int = 0

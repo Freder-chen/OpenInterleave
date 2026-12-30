@@ -1,7 +1,6 @@
 """Keep one conversation as the agent switches windows."""
 
 import asyncio
-from functools import partial
 
 from openinterleave import Environment, ToolError, Wait
 
@@ -14,7 +13,6 @@ class DesktopEnvironment(Environment):
         self.cancelled = cancelled
         self._input = asyncio.Lock()
         self.window = None
-        self.accepted = 0
         self.frame = None
         super().__init__(
             tools=[
@@ -41,31 +39,8 @@ class DesktopEnvironment(Environment):
             self.user(text)
         self.resume()
 
-    def _poll(self):
-        # The panel can request a pause before the worker handles its queued command.
-        if self.agent.paused:
-            self.pause()
-            return []
-        events = super()._poll()
-        for event in events:
-            if event.role == "user":
-                self.accepted = min(self.accepted + 1, self.agent.sent)
-                self.frame = None
-        return events
-
-    @property
-    def active(self):
-        # A new instruction supersedes replies that have not been dispatched.
-        return not self.cancelled.is_set() and self.accepted == self.agent.sent
-
-    def check(self, revision=None):
-        if self.cancelled.is_set():
-            raise asyncio.CancelledError
-        if revision is not None and revision != self.agent.sent:
-            raise ToolError("The task changed. Check the latest request.")
-
     def can_dispatch(self, events):
-        return self.active and super().can_dispatch(events)
+        return not self.cancelled.is_set() and super().can_dispatch(events)
 
     def submit(self, calls, session):
         actions = [name for name, _ in calls if name not in ("list_windows", Wait.name)]
@@ -81,33 +56,36 @@ class DesktopEnvironment(Environment):
         super().submit(calls, session)
 
     def on_idle(self):
-        self.agent.update(self, "ready")
+        self.agent.update(self.cancelled, "ready")
 
     async def act(self, name, args):
         if name == "list_windows":
             windows = native.list_windows(**args)
             return "\n".join(label for label, _ in windows.values()) or "No matching windows."
 
-        # A newer instruction can be acknowledged while this action is waiting.
-        check = partial(self.check, self.accepted)
+        # Stop can arrive from the panel thread during a native call.
+        def check_stop():
+            if self.cancelled.is_set():
+                raise asyncio.CancelledError
+
         async with self._input:
-            check()
+            check_stop()
             if name in ("launch_app", "select_window"):
                 if name == "launch_app":
                     target = await native.launch_app(args["name"].strip())
-                    check()
+                    check_stop()
                 else:
                     target = native.list_windows().get(args["window_id"])
                     if not target:
                         raise ToolError("Window unavailable. Use list_windows.")
                 self.window = self.frame = None
-                self.agent.update(self, "window")
+                self.agent.update(self.cancelled, "window")
                 if not target:
                     return "App opened without a visible window. Check list_windows."
                 label, window = target
-                await native.select_window(window, check)
+                await native.select_window(window, check_stop)
                 self.window = window
-                self.agent.update(self, "window", label)
+                self.agent.update(self.cancelled, "window", label)
                 return f"Selected {label}"
 
             if not self.window:
@@ -115,18 +93,17 @@ class DesktopEnvironment(Environment):
             if name == "screenshot":
                 self.frame = None
                 frame = await native.capture(self.window)
-                check()
+                check_stop()
                 if not frame:
                     self.window = None
-                    self.agent.update(self, "window")
+                    self.agent.update(self.cancelled, "window")
                     raise ToolError("Window unavailable. Use list_windows.")
                 self.frame = frame
                 size = f"Window #{self.window['window_id']}: {frame.width} x {frame.height} pixels."
-                self.observe("window", size, images=(frame.image,))
-                return "Screenshot attached."
+                return size, (frame.image,)
 
             if not self.frame:
                 raise ToolError("Call screenshot() before acting.")
             frame, self.frame = self.frame, None
-            await native.perform(self.window, frame, name, args, check)
+            await native.perform(self.window, frame, name, args, check_stop)
             return f"Sent {name} to window #{self.window['window_id']}."

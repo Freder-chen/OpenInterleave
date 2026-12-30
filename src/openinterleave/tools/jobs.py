@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import TYPE_CHECKING
 from weakref import ref
 
@@ -18,33 +18,23 @@ if TYPE_CHECKING:
 _tool_job: ContextVar[ref | None] = ContextVar("tool_job", default=None)
 
 
-@dataclass
-class _Call:
-    event: Event
-    announced: bool = False
-
-
 class ToolJobs:
     """Run one session's tools and publish their results."""
 
     def __init__(self, publish):
         self.publish = publish
-        self.tasks: dict[asyncio.Task[tuple[str, str]], _Call] = {}
+        # Keep the running event only until the model has seen it.
+        self.tasks: dict[asyncio.Task[None], Event | None] = {}
 
     def __len__(self):
-        return len(self.tasks)
-
-    @property
-    def publishing(self) -> bool:
-        """A handler finished but its result callback has not run yet."""
-        return any(task.done() for task in self.tasks)
+        return sum(not job.done() for job in self.tasks)
 
     def announce(self, events: list[Event]):
         """Report running calls when requested, skipping completed jobs."""
-        for task, call in self.tasks.items():
-            if not task.done() and not call.announced:
-                call.announced = True
-                events.append(replace(call.event, text=""))
+        for task, event in self.tasks.items():
+            if event is not None and not task.done():
+                events.append(replace(event, text=""))
+                self.tasks[task] = None
 
     @property
     def current(self):
@@ -53,8 +43,8 @@ class ToolJobs:
 
     def start(self, event, tool):
         job = asyncio.create_task(self._run_tool(event, tool))
-        self.tasks[job] = _Call(event)
-        job.add_done_callback(self._finish_tool)
+        self.tasks[job] = event
+        job.add_done_callback(self.tasks.pop)
 
     def cancel(self):
         """Cancel outstanding tools when the session closes."""
@@ -71,21 +61,20 @@ class ToolJobs:
     async def _run_tool(self, event: Event, tool):
         _tool_job.set(ref(asyncio.current_task()))
         try:
-            result = await tool.call(json.loads(event.text))
-            if not isinstance(result, str):
-                raise ToolError("Tool.call must return text")
-            return "ok", result
+            value = await tool.call(json.loads(event.text))
+            text, images = value if isinstance(value, tuple) else (value, ())
+            if not isinstance(images, tuple) or not all(isinstance(url, str) for url in images):
+                raise ToolError("Expected a tuple of image URLs")
+            result = replace(event, status="ok", text=text, images=images)
+        except asyncio.CancelledError:
+            text = "Tool cancelled. Check for partial effects before retrying."
+            result = replace(event, status="cancelled", text=text)
         except (asyncio.TimeoutError, TimeoutError):
-            return "timeout", "Tool timed out"
+            result = replace(event, status="timeout", text="Tool timed out")
         except ToolError as error:
-            return "error", str(error)
+            result = replace(event, status="error", text=str(error))
         except Exception as error:  # noqa: BLE001 - report tool errors without exposing arguments
-            return "error", f"Tool failed: {type(error).__name__}"
+            result = replace(event, status="error", text=f"Tool failed: {type(error).__name__}")
 
-    def _finish_tool(self, job):
-        call = self.tasks.pop(job)
-        if job.cancelled():
-            status, text = "cancelled", "Tool cancelled. Check for partial effects before retrying."
-        else:
-            status, text = job.result()
-        self.publish(replace(call.event, status=status, text=text))
+        # Publish before the task finishes so the environment can never miss a result.
+        self.publish(result)

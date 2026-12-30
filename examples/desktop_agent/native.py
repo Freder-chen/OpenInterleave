@@ -87,7 +87,7 @@ async def launch_app(name):
         if not path:
             raise ToolError("App not found. Use its installed name or bundle ID.")
         url = A.NSURL.fileURLWithPath_(path)
-    # Only select_window may bring the app forward, after checking for corrections.
+    # Only select_window brings the app forward.
     config = A.NSWorkspaceOpenConfiguration.configuration()
     config.setActivates_(False)
     app = await _request(
@@ -122,17 +122,17 @@ def _focused(window):
     return focused is not None and _AXUIElementGetWindow(focused, None) == (0, window["window_id"])
 
 
-async def select_window(window, check):
+async def select_window(window, check_stop):
     if _focused(window):
         return
     app = A.NSRunningApplication.runningApplicationWithProcessIdentifier_(window["pid"])
-    check()
+    check_stop()
     if not app or not app.activateWithOptions_(0):
         raise ToolError("Cannot activate the app. Refresh the window list.")
     target = AX.AXUIElementCreateApplication(window["pid"])
     for item in _attribute(target, "AXWindows") or ():
         if _AXUIElementGetWindow(item, None) == (0, window["window_id"]):
-            check()
+            check_stop()
             AX.AXUIElementPerformAction(item, "AXRaise")
             break
     for _ in range(20):
@@ -240,7 +240,7 @@ def _mouse(kind, point, button=0, count=1):
     CG.CGEventPost(CG.kCGHIDEventTap, event)
 
 
-async def perform(window, frame, name, args, check):
+async def perform(window, frame, name, args, check_stop):
     """Use the live desktop. Never refocus a window to replay a stale action."""
     if not _focused(window):
         raise ToolError("The active window changed. Select the target again.")
@@ -253,7 +253,7 @@ async def perform(window, frame, name, args, check):
         if _attribute(focus, "AXSubrole") == "AXSecureTextField":
             raise ToolError("Cannot type into a protected field.")
         if name == "press_key":
-            check()
+            check_stop()
             _key(args["key"])
             return
         text = args["text"]
@@ -262,7 +262,7 @@ async def perform(window, frame, name, args, check):
                 await asyncio.sleep(0.02)
                 if not _focused(window) or _attribute(app, "AXFocusedUIElement") != focus:
                     raise ToolError("Input focus changed. Check the field for partial text.")
-            check()
+            check_stop()
             _key(text=text[start : start + 8])
         return
 
@@ -286,7 +286,7 @@ async def perform(window, frame, name, args, check):
         ):
             raise ToolError("The target is covered or off screen.")
 
-    check()
+    check_stop()
     _mouse(CG.kCGEventMouseMoved, point)
     if name == "hover":
         return
@@ -307,7 +307,7 @@ async def perform(window, frame, name, args, check):
     for count in range(1, args.get("count", 1) + 1):
         if count > 1 and not _focused(window):
             raise ToolError("The active window changed after the first click.")
-        check()
+        check_stop()
         _mouse(down, point, button, count)
         try:
             if drag:
@@ -316,7 +316,7 @@ async def perform(window, frame, name, args, check):
                     await asyncio.sleep(1 / 60)
                     if not _focused(window):
                         raise ToolError("The active window changed during the drag.")
-                    check()
+                    check_stop()
                     point = x + (end[0] - x) * i / 18, y + (end[1] - y) * i / 18
                     _mouse(CG.kCGEventLeftMouseDragged, point)
             else:

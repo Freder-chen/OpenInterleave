@@ -37,21 +37,6 @@ def parse_json(text: str):
 templates.filters["fromjson"] = parse_json
 
 
-def preview_reply(parts: tuple[str, str | None], tool_tag: str, *end_tags: str):
-    """Hide tool arguments and control tags split across streamed chunks."""
-    tags = (tool_tag, "</think>", *end_tags)
-
-    def visible(part: str) -> str:
-        part = part.partition(tool_tag)[0]
-        start = part.rfind("<")
-        if start >= 0 and any(tag.startswith(part[start:]) for tag in tags):
-            part = part[:start]
-        return part.rstrip()
-
-    reasoning, answer = parts
-    return visible(reasoning), visible(answer) if answer is not None else None
-
-
 def parse_blocks(pattern, text, error, start=0):
     """Read consecutive tool tags. Reject the whole batch if any tag is malformed."""
     while start < len(text):
@@ -68,6 +53,9 @@ class ModelProtocol(Protocol):
     assistant_header: list[int]
     stop_ids: set[int]
     image_marker: str | None = None
+    thinking: bool
+    tool_tag: str
+    end_tags: tuple[str, ...]
 
     @staticmethod
     def escape(text: str) -> str: ...
@@ -77,12 +65,13 @@ class ModelProtocol(Protocol):
             return {"role": "user", "content": self.escape(event.text)}
         source = f"{event.call_id} {event.name}" if event.call_id else event.name
         text = self.escape(f"{source} ({event.status})\n{event.text}")
-        if not event.images:
-            return {"role": "tool", "content": text}
-        if not self.image_marker:
-            raise ValueError("The selected protocol does not support images")
-        markers = self.image_marker * len(event.images)
-        return {"role": "user", "content": f"Observation from {text.rstrip()}{markers}"}
+        if event.images:
+            if not self.image_marker:
+                raise ValueError("The selected protocol does not support images")
+            text = text.rstrip() + self.image_marker * len(event.images)
+            if event.role == "observation":
+                return {"role": "user", "content": f"Observation from {text}"}
+        return {"role": "tool", "content": text}
 
     def input_prefix(self, history: list[int]) -> list[int]:
         """Separate the next input from an existing conversation."""
@@ -103,11 +92,27 @@ class ModelProtocol(Protocol):
 
     def split_reply(self, text: str) -> tuple[str, str | None]:
         """Return the reasoning and answer, or None for an unfinished answer."""
-        ...
+        text = text.rstrip()
+        for tag in self.end_tags:
+            text = text.removesuffix(tag)
+        if not self.thinking:
+            return "", text.strip()
+        reasoning, closed, answer = text.partition("</think>")
+        return reasoning.strip(), answer.strip() if closed else None
 
     def preview(self, text: str) -> tuple[str, str | None]:
-        """Return the displayable part of an unfinished reply."""
-        ...
+        """Hide tool arguments and control tags split across streamed chunks."""
+        tags = (self.tool_tag, "</think>", *self.end_tags)
+
+        def visible(part: str) -> str:
+            part = part.partition(self.tool_tag)[0]
+            start = part.rfind("<")
+            if start >= 0 and any(tag.startswith(part[start:]) for tag in tags):
+                part = part[:start]
+            return part.rstrip()
+
+        reasoning, answer = self.split_reply(text)
+        return visible(reasoning), visible(answer) if answer is not None else None
 
     def calls(
         self, text: str, *, tools: list[dict], token_ids: list[int], start: int = 0

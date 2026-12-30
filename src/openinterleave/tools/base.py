@@ -80,10 +80,13 @@ class Tool:
             "additionalProperties": False,
         }
 
-    async def call(self, arguments: dict) -> str:
+    async def call(self, arguments: dict) -> str | tuple[str, tuple[str, ...]]:
+        """Return text, optionally paired with a tuple of image URLs."""
         if self.handler is None:
             raise NotImplementedError("Tools without a handler must implement call()")
         result = await self.handler(**arguments)
+        if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], tuple):
+            return result
         return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
 
     def validate_arguments(self, arguments: dict):

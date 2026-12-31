@@ -36,8 +36,9 @@ from openinterleave.protocol import create_protocol
 
 async def main():
     env = Environment()
-    env.user("Plan a detailed seven-day trip to Japan.")
-    env.user("Change of plan. Just name the capital of that country.", at=8)
+    env.emit(Event("user", "Plan a detailed seven-day trip to Japan."))
+    # Interrupt after eight generated tokens.
+    env.emit(Event("user", "Change of plan. Just name the capital of that country."), at=8)
 
     async with VLLMBackend(
         model="DeepSeek-V4.1-Flash-1214",

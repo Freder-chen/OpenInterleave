@@ -104,7 +104,7 @@ class DesktopAgent:
         """Apply commands on the worker. Only session changes need asynchronous cleanup."""
         if cancelled is None:
             self.env = None
-            self.pending = []
+            self.pending.clear()
             self.sessions.put_nowait((command, None))
             return
         if cancelled.is_set():
@@ -187,9 +187,9 @@ class DesktopAgent:
             if command == "quit":
                 return
             if command == "start" and not cancelled.is_set():
-                running = asyncio.create_task(self.run(cancelled, self.pending))
+                running = asyncio.create_task(self.run(cancelled))
 
-    async def run(self, cancelled, pending):
+    async def run(self, cancelled):
         try:
             args = self.args
             async with VLLMBackend(
@@ -198,9 +198,9 @@ class DesktopAgent:
                 if cancelled.is_set():
                     return
                 self.env = env = DesktopEnvironment(self, cancelled, backend)
-                for command in pending:
+                for command in self.pending:
                     env.accept(*command)
-                pending.clear()
+                self.pending.clear()
 
                 runtime = Runtime(backend, self.protocol, env)
                 shown_calls = 0

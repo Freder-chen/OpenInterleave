@@ -121,7 +121,7 @@ async def interact(workspace, backend, protocol, tools):
         if text:
             if env is None or env.close_reason is not None:
                 return
-            env.user(text)
+            env.emit(Event("user", text))
             chat.append(ACCENT, f"\n› {text}")
             chat.top = None
         prompt.buffer.reset(append_to_history=True)

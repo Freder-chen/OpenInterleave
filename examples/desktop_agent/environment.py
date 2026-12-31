@@ -2,7 +2,7 @@
 
 import asyncio
 
-from openinterleave import Environment, ToolError, Wait
+from openinterleave import Environment, Event, ToolError, Wait
 
 from . import native, tools
 
@@ -36,7 +36,7 @@ class DesktopEnvironment(Environment):
         if command == "pause":
             return self.pause()
         if command == "send":
-            self.user(text)
+            self.emit(Event("user", text))
         self.resume()
 
     def can_dispatch(self, events):

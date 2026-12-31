@@ -30,7 +30,10 @@ class Runtime:
         reply_start = None
         try:
             events = await self.env.receive(idle=True)
-            while events is not None and not self.env.close_reason:
+            if not events:
+                self.finish_reason = "stop"
+                return
+            while not self.env.close_reason:
                 if self.env.paused or (not events and reply_start is not None):
                     events.extend(await self.env.receive())
                 # Commit the whole batch before exposing any of its events.
@@ -167,10 +170,9 @@ class Runtime:
                         reply_start = None
                 elif not events:
                     events = await self.env.receive(idle=reason == "stop")
-                    if reason != "stop" and not events:
+                    if not events:
                         self.finish_reason = reason
                         return
-            self.finish_reason = "stop"
         except Exception:
             self.finish_reason = "error"
             raise

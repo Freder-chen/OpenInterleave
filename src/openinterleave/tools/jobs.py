@@ -26,14 +26,14 @@ class ToolJobs:
         # Keep the running event only until the model has seen it.
         self.tasks: dict[asyncio.Task[None], Event | None] = {}
 
-    def __len__(self):
-        return sum(not job.done() for job in self.tasks)
+    def __bool__(self) -> bool:
+        return any(not job.done() for job in self.tasks)
 
     def announce(self, events: list[Event]):
         """Report running calls when requested, skipping completed jobs."""
         for task, event in self.tasks.items():
             if event is not None and not task.done():
-                events.append(replace(event, text=""))
+                events.append(event)
                 self.tasks[task] = None
 
     @property
@@ -41,8 +41,8 @@ class ToolJobs:
         owner = _tool_job.get()
         return owner() if owner else None
 
-    def start(self, event, tool):
-        job = asyncio.create_task(self._run_tool(event, tool))
+    def start(self, event: Event, tool, payload: str):
+        job = asyncio.create_task(self._run_tool(event, tool, payload))
         self.tasks[job] = event
         job.add_done_callback(self.tasks.pop)
 
@@ -58,13 +58,11 @@ class ToolJobs:
         if self.tasks and self.current not in self.tasks:
             await asyncio.wait(self.tasks)
 
-    async def _run_tool(self, event: Event, tool):
+    async def _run_tool(self, event: Event, tool, payload: str):
         _tool_job.set(ref(asyncio.current_task()))
         try:
-            value = await tool.call(json.loads(event.text))
+            value = await tool.call(json.loads(payload))
             text, images = value if isinstance(value, tuple) else (value, ())
-            if not isinstance(images, tuple) or not all(isinstance(url, str) for url in images):
-                raise ToolError("Expected a tuple of image URLs")
             result = replace(event, status="ok", text=text, images=images)
         except asyncio.CancelledError:
             text = "Tool cancelled. Check for partial effects before retrying."

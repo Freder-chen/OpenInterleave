@@ -26,11 +26,12 @@ class SearchFlights(Tool):
 
 async def main():
     env = Environment(tools=[SearchFlights(), Wait()])
-    env.user(
-        "Use search_flights once to find today's flights from Beijing to Shanghai. "
-        "If you need the search result to continue, call wait()."
+    env.emit(Event(
+        "user", "Use search_flights once to find today's flights from Beijing to Shanghai. If you need the search result to continue, call wait()."
+    ))
+    update = Event(
+        "user", "Only afternoon departures under CNY 1000. Give just the matching flight number."
     )
-    update = "Only afternoon departures under CNY 1000. Give just the matching flight number."
 
     async with VLLMBackend(
         model="DeepSeek-V4.1-Flash-1214", base_url="http://localhost:8000"
@@ -46,7 +47,7 @@ async def main():
                     print(f"{label} > {item.text}" if item.text else label)
                 elif timer is None and env.tools_running:
                     print("Searching...")
-                    timer = asyncio.get_running_loop().call_later(0.1, env.user, update)
+                    timer = asyncio.get_running_loop().call_later(0.1, env.emit, update)
         finally:
             if timer:
                 timer.cancel()

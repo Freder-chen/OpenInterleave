@@ -73,10 +73,6 @@ class ModelProtocol(Protocol):
                 return {"role": "user", "content": f"Observation from {text}"}
         return {"role": "tool", "content": text}
 
-    def input_prefix(self, history: list[int]) -> list[int]:
-        """Separate the next input from an existing conversation."""
-        ...
-
     async def encode(
         self,
         backend: VLLMBackend,

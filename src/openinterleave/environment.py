@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 import heapq
 import json
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, Iterable
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field
 from itertools import count
-from typing import TYPE_CHECKING, Literal, overload
+from typing import TYPE_CHECKING, Literal
 
-from .tools import ToolJobs, Wait
+from .tools import Tool, ToolError, ToolJobs, Wait
 
 if TYPE_CHECKING:
     from .context import Session
@@ -24,7 +24,7 @@ class Event:
     call_id: str | None = None
     name: str | None = None
     status: Literal["running", "ok", "timeout", "cancelled", "error"] = "ok"
-    scheduled_at: int | None = None
+    _: KW_ONLY
     interrupted: bool = False
     # Image URLs or data URLs in prompt order.
     images: tuple[str, ...] = field(default=(), repr=False)
@@ -32,6 +32,11 @@ class Event:
     def __post_init__(self):
         if not isinstance(self.text, str):
             raise TypeError("Expected event text")
+        if not isinstance(self.images, tuple) or not all(
+            isinstance(url, str) for url in self.images
+        ):
+            error = ToolError if self.role == "tool" else TypeError
+            raise error("Expected a tuple of image URLs")
         if self.images and not (
             self.role == "observation" or (self.role == "tool" and self.status == "ok")
         ):
@@ -59,7 +64,7 @@ class Environment:
 
     def __init__(
         self,
-        tools=(),
+        tools: Iterable[Tool] = (),
         *,
         interactive: bool = False,
         compact_after_tokens: int | None = None,
@@ -68,7 +73,11 @@ class Environment:
             type(compact_after_tokens) is not int or compact_after_tokens < 0
         ):
             raise ValueError("compact_after_tokens must be a nonnegative integer or None")
-        self.tools = {tool.name: tool for tool in tools}
+        self.tools = {}
+        for tool in tools:
+            if not isinstance(tool.name, str) or not tool.name.strip():
+                raise ValueError("Expected a tool name")
+            self.tools[tool.name] = tool
         self.schemas = [{"type": "function", "function": t.function} for t in self.tools.values()]
         self.interactive = interactive
         self.compact_after_tokens = compact_after_tokens
@@ -85,16 +94,15 @@ class Environment:
         self.close_reason: str | None = None
 
     def emit(self, event: Event, *, at: int | None = None):
-        """Queue an event now or when the model reaches token count 'at'."""
+        """Queue an event now or at an absolute model token count."""
         if self.close_reason:
             raise RuntimeError("Session closed")
         if not isinstance(event, Event):
             raise TypeError("Expected an Event")
         if event.status == "running":
             raise ValueError("Only ToolJobs can announce running tools")
-        if at is not None:
-            event = replace(event, scheduled_at=at)
-        at = self.model_tokens if event.scheduled_at is None else event.scheduled_at
+        if at is None:
+            at = self.model_tokens
         if type(at) is not int or at < self.model_tokens:
             raise ValueError("Event position must be an integer at or after the current position")
         heapq.heappush(self._queue, (at, next(self._order), event))
@@ -115,13 +123,6 @@ class Environment:
             self._tasks[task] = "cancelled"
             task.cancel()
 
-    def user(self, text: str, *, at: int | None = None):
-        self.emit(Event("user", text, scheduled_at=at))
-
-    def observe(self, source: str, text: str, *, images: tuple[str, ...] = ()):
-        """Deliver a snapshot just like a user message or tool result."""
-        self.emit(Event("observation", text, name=source, images=images))
-
     def watch(self, source: str, snapshots: AsyncIterable[str]) -> asyncio.Task:
         """Feed an asynchronous source until it ends or the session closes."""
         if self.close_reason:
@@ -138,7 +139,7 @@ class Environment:
                     async for text in items:
                         if self.close_reason:
                             break
-                        self.observe(source, text)
+                        self.emit(Event("observation", text, name=source))
                         await asyncio.sleep(0)
             except Exception as exc:  # noqa: BLE001 - keep the other sources running
                 if not self.close_reason:
@@ -193,14 +194,8 @@ class Environment:
         self.model_tokens += count
         return count, []
 
-    @overload
-    async def receive(self, *, idle: Literal[False] = False) -> list[Event]: ...
-
-    @overload
-    async def receive(self, *, idle: bool) -> list[Event] | None: ...
-
-    async def receive(self, *, idle=False) -> list[Event] | None:
-        """Return ready input, or None when an idle one-shot session is done."""
+    async def receive(self, *, idle: bool = False) -> list[Event]:
+        """Return ready events. When idle, wait for input or session completion."""
         # Give queued updates and completed tools a chance to publish.
         await asyncio.sleep(0)
         while not self.close_reason:
@@ -220,7 +215,7 @@ class Environment:
                 if self._has_user:
                     self.on_idle()
                 if not self.interactive and not self._wake.is_set():
-                    return None if idle else []
+                    break
             await self._wake.wait()
         return []
 
@@ -302,9 +297,9 @@ class Environment:
                 wait = True
                 continue
             call_id = f"call_{session.call_count}"
-            event = Event("tool", payload, call_id, tool.name, "running")
+            event = Event("tool", "", call_id, tool.name, "running")
             session.unreported_calls[call_id] = tool.name, payload
-            self._jobs.start(event, tool)
+            self._jobs.start(event, tool, payload)
         self._waiting = wait and self.tools_running
         self._action_retries = 0
 

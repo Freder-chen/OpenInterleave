@@ -100,7 +100,8 @@ class _QwenProtocol(ModelProtocol):
             if self.assistant_header:
                 return
             ids = await backend.tokenize("<|endoftext|></think><tool_call></tool_call><|im_end|>\n")
-            eos, self._think_end, self._call_start, self._call_end, end, newline = ids
+            eos, self._think_end, call_start, call_end, end, newline = ids
+            self._call_markers = (call_start, call_end)
             self.stop_ids = {eos, end}
             self._turn_end = [end, newline]
             header = self.render([], continuation=True, add_generation_prompt=True)
@@ -146,8 +147,7 @@ class _QwenProtocol(ModelProtocol):
         if self.thinking:
             start = token_ids.index(self._think_end, start) + 1
         token_ids = token_ids[start:]
-        markers = (self._call_start, self._call_end)
-        if any(token_ids.count(marker) != len(calls) for marker in markers):
+        if any(token_ids.count(marker) != len(calls) for marker in self._call_markers):
             raise ValueError("Expected special tokens around each tool call")
         return calls
 

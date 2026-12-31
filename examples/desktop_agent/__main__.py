@@ -125,13 +125,14 @@ class DesktopAgent:
                 self.update(cancelled, "user", text)
             self.update(cancelled, "status", "Thinking...")
 
-    def stop(self, cancelled, reason):
+    def stop(self, cancelled, error=None):
         cancelled.set()
 
         def halt():
             if self.current is cancelled:
-                self.command("stop", reason)
-                self.panel.update("error", reason)
+                self.command("stop", error or "Ready")
+                if error:
+                    self.panel.update("error", error)
 
         callAfter(halt)
 
@@ -203,34 +204,30 @@ class DesktopAgent:
                 self.pending.clear()
 
                 runtime = Runtime(backend, self.protocol, env)
-                shown_calls = 0
                 with objc.autorelease_pool():
                     async with aclosing(runtime.stream()) as stream:
                         async for item in stream:
                             if isinstance(item, Event):
                                 self.on_event(env, item)
-                            elif runtime.session.call_count > shown_calls:
-                                for label in tool_call_labels(runtime.session, shown_calls):
+                            elif runtime.tool_calls:
+                                for label in tool_call_labels(runtime):
                                     with suppress(Exception):
                                         self.update(cancelled, "tool_call", label)
-                                shown_calls = runtime.session.call_count
                             elif runtime.reply_text:
                                 thought, answer = self.protocol.preview(runtime.reply_text)
                                 if thought:
                                     self.update(cancelled, "reasoning", thought)
                                 if answer:
                                     self.update(cancelled, "reply", answer)
-            if runtime.finish_reason == "length":
-                self.stop(cancelled, "Token limit reached. Send a shorter request to start over.")
-            elif not cancelled.is_set():
-                self.stop(cancelled, f"Task stopped ({runtime.finish_reason}).")
+            error = "Token limit reached" if runtime.finish_reason == "length" else None
         except ContextError as exc:
-            self.stop(cancelled, f"{exc}. Send a new request to start over.")
+            error = str(exc)
         except Exception as exc:  # Do not expose server payloads.
-            self.stop(
-                cancelled,
-                f"Task stopped ({type(exc).__name__}). Check the connection and permissions.",
-            )
+            error = f"Task stopped ({type(exc).__name__})"
+
+        if error:
+            error += ". Send a new request to start over."
+        self.stop(cancelled, error)
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ from contextlib import aclosing
 from dataclasses import replace
 
 from .backend import VLLMBackend
-from .context import Compactor, ContextError, Session
+from .context import Compactor, Session
 from .environment import Environment, Event
 from .protocol.base import ModelProtocol
 
@@ -20,25 +20,32 @@ class Runtime:
         self.session = Session()
         self.compactor = Compactor(backend, protocol, env)
         self.reply_text: str | None = None
-        self.finish_reason: str | None = None
+        self.tool_calls: list[tuple[str, dict]] = []
+
+    @property
+    def finish_reason(self) -> str | None:
+        return self.env.close_reason
 
     async def stream(
         self, *, extra_body: dict | None = None
     ) -> AsyncGenerator[Event | list[int], None]:
-        """Yield input events and accepted tokens. Consume once per runtime."""
+        """Yield events and tokens once. The final chunk exposes any submitted tool_calls."""
         current = self.session.current
         reply_start = None
+        outcome = "cancelled"
         try:
+            # Wait for the first user message.
             events = await self.env.receive(idle=True)
             if not events:
-                self.finish_reason = "stop"
+                outcome = "stop"
                 return
+
             while not self.env.close_reason:
+                # Apply queued input before starting or resuming a reply.
                 if self.env.paused or (not events and reply_start is not None):
                     events.extend(await self.env.receive())
-                # Commit the whole batch before exposing any of its events.
                 if events:
-                    # A request superseded before its first token has no output to interrupt.
+                    # An interruption needs at least one accepted token.
                     if reply_start is not None and len(current.token_ids) > reply_start:
                         index = next((i for i, e in enumerate(events) if e.role == "user"), 0)
                         events[index] = replace(events[index], interrupted=True)
@@ -53,35 +60,35 @@ class Runtime:
                     if events or self.env.close_reason:
                         continue
 
-                # Start a reply or resume the accepted prefix.
+                # Only a new reply needs an assistant header.
                 current = self.session.current
                 if reply_start is None:
                     if (
                         current.context_size + len(self.protocol.assistant_header)
                         >= self.backend.max_model_len
                     ):
-                        if current.images:
-                            raise ContextError("The prompt exceeds the model's context window")
-                        self.finish_reason = "length"
+                        outcome = "length"
                         return
                     current.token_ids.extend(self.protocol.assistant_header)
                     reply_start = len(current.token_ids)
                 resumed = len(current.token_ids) > reply_start
                 self.reply_text = None if resumed else ""
 
-                # Stream until new input, a stop, or the compaction threshold.
+                # Read until new input, a stop, or the compaction threshold.
                 stream = self.backend.generate_tokens(
                     current.token_ids, images=current.images, extra_body=extra_body
                 )
                 async with aclosing(stream):
-                    while part := await self.env.request(anext(stream), optional=True):
+                    while part := await self.env.request(anext(stream), interruptible=True):
                         chunk, text, reason, prompt_tokens = part
                         # vLLM reports the total size after expanding new images.
-                        if prompt_tokens is not None and prompt_tokens != current.context_size:
+                        if prompt_tokens is not None:
                             current.image_token_overhead = prompt_tokens - len(current.token_ids)
                             if prompt_tokens >= self.backend.max_model_len:
-                                raise ContextError("The prompt exceeds the model's context window")
-                            self.compactor.check_prompt_size(prompt_tokens)
+                                outcome = "length"
+                                return
+
+                        # A scheduled event may fall inside this chunk.
                         accepted, events = self.env.advance(len(chunk))
                         if accepted < len(chunk):
                             chunk, text, reason = chunk[:accepted], "", None
@@ -90,19 +97,20 @@ class Runtime:
                             current.has_output = True
                         if self.reply_text is not None:
                             self.reply_text += text
+
                         if self.protocol.is_stop(chunk, reason):
                             reason = "stop"
-                        elif reason in (None, "length") and self.compactor.due(
-                            current.context_size
-                        ):
+                        elif current.context_size >= self.backend.max_model_len:
+                            reason = "length"
+                        elif chunk and reason is None and self.compactor.due(current.context_size):
                             reason = "compact"
                         if events or reason:
                             break
                         if self.reply_text is None and text:
-                            # A split character can make the first resumed delta echo the prompt.
+                            # A pause can split a character across requests.
                             self.reply_text = await self.env.request(
                                 self.backend.detokenize(current.token_ids[reply_start:]),
-                                optional=True,
+                                interruptible=True,
                             )
                             if self.env.close_reason:
                                 return
@@ -111,7 +119,7 @@ class Runtime:
                         # Close the interrupted stream before waiting for input or resume.
                         continue
 
-                # Recheck input after decoding, before any tool can run.
+                # Recover the complete reply after a pause. Ignore an empty reply or EOS alone.
                 if reason == "stop":
                     if len(current.token_ids) == reply_start or (
                         len(current.token_ids) == reply_start + 1
@@ -119,10 +127,11 @@ class Runtime:
                     ):
                         self.reply_text = None
                     elif resumed and not events:
-                        # Parse the complete reply from its accepted tokens.
                         self.reply_text = await self.env.request(
                             self.backend.detokenize(current.token_ids[reply_start:])
                         )
+
+                    # New input can supersede a reply until its tools are submitted.
                     events.extend(await self.env.receive())
                     dispatch = self.env.can_dispatch(events)
                     if not dispatch:
@@ -143,6 +152,7 @@ class Runtime:
                                     raise ValueError("The revised reply was empty")
                             self.env.submit(calls, self.session)
                             if calls:
+                                self.tool_calls = calls
                                 self.reply_text = None
                         except ValueError as error:
                             self.reply_text = None
@@ -151,15 +161,24 @@ class Runtime:
                         reply_start = None
                 elif reason != "compact":
                     self.reply_text = None
+
+                # Expose the submitted batch with this chunk, including wait().
                 if self.env.close_reason:
                     return
                 yield chunk
+                self.tool_calls = []
 
+                if reason == "length":
+                    outcome = "length"
+                    return
+
+                # Finish compaction before applying any new input.
                 if reason == "compact":
                     new_trajectory = await self.env.request(
                         self.compactor.compact(self.session, extra_body=extra_body)
                     )
                     if new_trajectory is None:
+                        outcome = "length"
                         return
                     self.session.trajectories.append(new_trajectory)
                     self.reply_text = None
@@ -171,16 +190,16 @@ class Runtime:
                 elif not events:
                     events = await self.env.receive(idle=reason == "stop")
                     if not events:
-                        self.finish_reason = reason
+                        outcome = reason
                         return
         except Exception:
-            self.finish_reason = "error"
+            outcome = "error"
             raise
         finally:
+            self.tool_calls = []
             if reply_start is not None:
                 self.reply_text = None
-            self.finish_reason = self.env.close_reason or self.finish_reason or "cancelled"
-            await self.env.close()
+            await self.env.close(reason=outcome)
 
     async def _add_events(self, events, *, extra_body):
         """Compact at most once before committing a batch of events."""
@@ -188,13 +207,13 @@ class Runtime:
         ids = await self.protocol.encode(self.backend, current.token_ids, events, self.env.schemas)
         if self.env.close_reason:
             return
-        header_size = len(self.protocol.assistant_header)
-        size = current.context_size + len(ids) + header_size
-        if not current.has_output:
-            self.compactor.check_prompt_size(size)
-        elif self.compactor.due(size):
+        size = current.context_size + len(ids) + len(self.protocol.assistant_header)
+        if current.has_output and self.compactor.due(size):
             current = await self.compactor.compact(self.session, extra_body=extra_body)
             if self.env.close_reason:
+                return
+            if current is None:
+                await self.env.close(reason="length")
                 return
             # The summary changes the boundary before the first event.
             ids = await self.protocol.encode(
@@ -202,7 +221,6 @@ class Runtime:
             )
             if self.env.close_reason:
                 return
-            self.compactor.check_prompt_size(current.context_size + len(ids) + header_size)
             self.session.trajectories.append(current)
 
         current.token_ids.extend(ids)

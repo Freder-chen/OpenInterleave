@@ -2,15 +2,13 @@
 
 import argparse
 
-from openinterleave import Wait
 from openinterleave.protocol import PROTOCOLS, create_protocol
 
 
-def tool_call_labels(session, shown):
-    # The stream yields after submission, before results are consumed. Only wait has no job.
-    for number in range(shown + 1, session.call_count + 1):
-        name, args = session.unreported_calls.get(f"call_{number}", (Wait.name, "{}"))
-        yield f"{number} · {name}" + ("()" if args == "{}" else "")
+def tool_call_labels(runtime):
+    first = runtime.session.call_count - len(runtime.tool_calls) + 1
+    for number, (name, args) in enumerate(runtime.tool_calls, first):
+        yield f"{number} · {name}" + ("" if args else "()")
 
 
 def event_label(event):

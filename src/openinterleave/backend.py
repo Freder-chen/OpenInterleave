@@ -3,10 +3,8 @@
 from collections.abc import AsyncGenerator, Sequence
 from typing import Any
 
-from openai import AsyncOpenAI, AsyncStream, BadRequestError
+from openai import AsyncOpenAI, AsyncStream
 from typing_extensions import Self
-
-from .context import ContextError
 
 
 class VLLMBackend:
@@ -69,18 +67,14 @@ class VLLMBackend:
         if images:
             body["content_parts"] = [{"type": "image_url", "url": url} for url in images]
             body["stream_options"] = {"include_usage": True, "continuous_usage_stats": True}
-        try:
-            response = await self.client.post(
-                "/inference/v1/generate",
-                body=body,
-                cast_to=dict[str, Any],
-                stream=True,
-                stream_cls=AsyncStream[dict[str, Any]],
-            )
-        except BadRequestError as error:
-            if "maximum context length" in error.message:
-                raise ContextError("The prompt exceeds the model's context window") from error
-            raise
+        response = await self.client.post(
+            "/inference/v1/generate",
+            body=body,
+            cast_to=dict[str, Any],
+            stream=True,
+            stream_cls=AsyncStream[dict[str, Any]],
+        )
+        # /tokenize can't take images with token IDs, so read prompt_tokens from the first chunk.
         first = True
         async with response:
             async for part in response:

@@ -55,7 +55,7 @@ async def main():
         reason = await interact(workspace, backend, protocol, tools)
 
     if reason not in (None, "cancelled", "stop"):
-        parser.exit(1, f"No complete answer ({reason}).\n")
+        parser.exit(1, "No complete answer.\n")
 
 
 if __name__ == "__main__":

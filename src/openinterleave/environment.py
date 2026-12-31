@@ -85,7 +85,7 @@ class Environment:
         self._waiting = False
         self.paused = False
         self._queue: list[tuple[int, int, Event]] = []
-        self._tasks: dict[asyncio.Task, Literal["required", "optional", "cancelled"]] = {}
+        self._tasks: dict[asyncio.Task, Literal["required", "interruptible", "cancelled"]] = {}
         self._has_user = False
         self._order = count()
         self._jobs = ToolJobs(self._publish)
@@ -115,7 +115,9 @@ class Environment:
         """Interrupt generation without cancelling submitted tools."""
         self._wake.set()
         for task, state in self._tasks.items():
-            if state == "optional" or (self.close_reason and task is not asyncio.current_task()):
+            if state == "interruptible" or (
+                self.close_reason and task is not asyncio.current_task()
+            ):
                 self._cancel(task)
 
     def _cancel(self, task):
@@ -151,11 +153,11 @@ class Environment:
         task.add_done_callback(self._tasks.pop)
         return task
 
-    async def request(self, work, *, optional=False):
-        """Discard interrupted stream reads. Finish encoding and compaction unless closed."""
+    async def request(self, work, *, interruptible: bool = False):
+        """New input and pauses cancel interruptible requests. Closing cancels all work."""
         task = asyncio.create_task(work)
-        self._tasks[task] = "optional" if optional else "required"
-        if self.close_reason or (optional and not self._can_generate):
+        self._tasks[task] = "interruptible" if interruptible else "required"
+        if self.close_reason or (interruptible and not self._can_generate):
             self._cancel(task)
         try:
             # A second cancellation must not interrupt the first one's cleanup.

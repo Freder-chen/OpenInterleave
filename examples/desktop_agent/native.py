@@ -13,6 +13,8 @@ import ScreenCaptureKit as SC
 
 from openinterleave import ToolError
 
+from . import tools
+
 # AX windows can have identical titles and bounds. Match the WindowServer ID.
 _AXUIElementGetWindow = None
 objc.loadBundleFunctions(
@@ -245,14 +247,14 @@ async def perform(window, frame, name, args, check_stop):
     if not _focused(window):
         raise ToolError("The active window changed. Select the target again.")
 
-    if name in ("type_text", "press_key"):
+    if name in (tools.TypeText.name, tools.PressKey.name):
         app = AX.AXUIElementCreateApplication(window["pid"])
         focus = _attribute(app, "AXFocusedUIElement")
-        if focus != frame.focus or (name == "type_text" and focus is None):
+        if focus != frame.focus or (name == tools.TypeText.name and focus is None):
             raise ToolError("Input focus changed. Check the latest screenshot.")
         if _attribute(focus, "AXSubrole") == "AXSecureTextField":
             raise ToolError("Cannot type into a protected field.")
-        if name == "press_key":
+        if name == tools.PressKey.name:
             check_stop()
             _key(args["key"])
             return
@@ -266,11 +268,14 @@ async def perform(window, frame, name, args, check_stop):
             _key(text=text[start : start + 8])
         return
 
-    drag = name == "drag"
-    point = (
-        frame.point(args["from_x"], args["from_y"]) if drag else frame.point(args["x"], args["y"])
-    )
-    end = frame.point(args["to_x"], args["to_y"]) if drag else point
+    if name == tools.Drag.name:
+        point = frame.point(args["from_x"], args["from_y"])
+        end = frame.point(args["to_x"], args["to_y"])
+    elif name in (tools.Click.name, tools.Hover.name, tools.Scroll.name):
+        point = frame.point(args["x"], args["y"])
+        end = None
+    else:
+        raise ToolError("Unsupported mouse action.")
     info = CG.CGWindowListCopyWindowInfo(CG.kCGWindowListOptionIncludingWindow, window["window_id"])
     if (
         not info
@@ -279,7 +284,7 @@ async def perform(window, frame, name, args, check_stop):
     ):
         raise ToolError("The window moved or resized. Check the new screenshot.")
     screen_height = CG.CGDisplayBounds(CG.CGMainDisplayID()).size.height
-    for x, y in (point, end) if drag else (point,):
+    for x, y in (point, end) if end is not None else (point,):
         if (
             A.NSWindow.windowNumberAtPoint_belowWindowWithWindowNumber_((x, screen_height - y), 0)
             != window["window_id"]
@@ -288,9 +293,9 @@ async def perform(window, frame, name, args, check_stop):
 
     check_stop()
     _mouse(CG.kCGEventMouseMoved, point)
-    if name == "hover":
+    if name == tools.Hover.name:
         return
-    if name == "scroll":
+    if name == tools.Scroll.name:
         amount = min(args.get("amount", 3), 50)
         dx, dy = {
             "up": (0, amount),
@@ -310,7 +315,7 @@ async def perform(window, frame, name, args, check_stop):
         check_stop()
         _mouse(down, point, button, count)
         try:
-            if drag:
+            if end is not None:
                 x, y = point
                 for i in range(1, 19):
                     await asyncio.sleep(1 / 60)

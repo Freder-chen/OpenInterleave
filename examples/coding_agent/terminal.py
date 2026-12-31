@@ -164,18 +164,16 @@ async def interact(workspace, backend, protocol, tools):
                 tools, interactive=True, compact_after_tokens=int(0.7 * backend.max_model_len)
             )
             runtime = Runtime(backend, protocol, env)
-            shown_calls = 0
             try:
                 env.watch("workspace", workspace.changes())
                 async with aclosing(runtime.stream()) as stream:
                     async for item in stream:
                         if isinstance(item, Event):
                             chat.event(item)
-                        elif runtime.session.call_count > shown_calls:
-                            for label in tool_call_labels(runtime.session, shown_calls):
+                        elif runtime.tool_calls:
+                            for label in tool_call_labels(runtime):
                                 with suppress(Exception):
                                     chat.append("fg:ansicyan", f"Tool Call · {label}")
-                            shown_calls = runtime.session.call_count
                         elif runtime.reply_text:
                             chat.preview(*protocol.preview(runtime.reply_text))
                         app.invalidate()

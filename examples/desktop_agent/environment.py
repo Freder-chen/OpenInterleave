@@ -20,12 +20,7 @@ class DesktopEnvironment(Environment):
                 tools.LaunchApp(self),
                 tools.SelectWindow(self),
                 tools.Screenshot(self),
-                tools.Click(self),
-                tools.Hover(self),
-                tools.Drag(self),
-                tools.Scroll(self),
-                tools.TypeText(self),
-                tools.PressKey(self),
+                *(tool(self) for tool in tools.INPUT_TOOLS),
                 Wait(),
             ],
             interactive=True,
@@ -43,12 +38,12 @@ class DesktopEnvironment(Environment):
         return not self.cancelled.is_set() and super().can_dispatch(events)
 
     def submit(self, calls, session):
-        actions = [name for name, _ in calls if name not in ("list_windows", Wait.name)]
+        actions = [name for name, _ in calls if name not in (tools.ListWindows.name, Wait.name)]
         if len(actions) > 1:
             raise ValueError("Only list_windows and wait can accompany an action.")
-        if actions and actions[0] in ("click", "hover", "drag", "scroll", "type_text", "press_key"):
+        if actions and isinstance(self.tools.get(actions[0]), tools.INPUT_TOOLS):
             # A queued capture may replace the frame before the action runs.
-            if any(name == "screenshot" for name, _ in session.unreported_calls.values()):
+            if any(name == tools.Screenshot.name for name, _ in session.unreported_calls.values()):
                 raise ToolError("Wait for the pending screenshot before acting.")
             images = session.current.images
             if not self.frame or not images or images[-1] != self.frame.image:
@@ -59,7 +54,7 @@ class DesktopEnvironment(Environment):
         self.agent.update(self.cancelled, "ready")
 
     async def act(self, name, args):
-        if name == "list_windows":
+        if name == tools.ListWindows.name:
             windows = native.list_windows(**args)
             return "\n".join(label for label, _ in windows.values()) or "No matching windows."
 
@@ -70,8 +65,8 @@ class DesktopEnvironment(Environment):
 
         async with self._input:
             check_stop()
-            if name in ("launch_app", "select_window"):
-                if name == "launch_app":
+            if name in (tools.LaunchApp.name, tools.SelectWindow.name):
+                if name == tools.LaunchApp.name:
                     target = await native.launch_app(args["name"].strip())
                     check_stop()
                 else:
@@ -90,7 +85,7 @@ class DesktopEnvironment(Environment):
 
             if not self.window:
                 raise ToolError("Select a window first.")
-            if name == "screenshot":
+            if name == tools.Screenshot.name:
                 self.frame = None
                 frame = await native.capture(self.window)
                 check_stop()

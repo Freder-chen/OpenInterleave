@@ -104,3 +104,7 @@ class PressKey(DesktopAction):
         "cmd+a cmd+z cmd+shift+z cmd+l cmd+f cmd+g cmd+shift+g cmd+left cmd+right cmd+up cmd+down"
     )
     parameters = Tool.params({"key": {"type": "string", "enum": keys.split()}})
+
+
+# Register mouse and keyboard tools together. Each consumes one screenshot.
+INPUT_TOOLS = (Click, Hover, Drag, Scroll, TypeText, PressKey)
